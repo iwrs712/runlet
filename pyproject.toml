@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "runlet"
+version = "0.1.0"
+description = "Durable execution for tool-using LLM agents: event-sourced turns, live SSE streams, crash recovery, and pluggable models and E2B sandboxes."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "iwrs712" }]
+keywords = [
+  "ai",
+  "agents",
+  "llm",
+  "agent-framework",
+  "durable-execution",
+  "event-sourcing",
+  "e2b",
+  "sse",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+dependencies = [
+  "SQLAlchemy[asyncio]>=2.0",
+  "aiosqlite>=0.20",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "httpx>=0.27",
+  "jsonschema>=4.23",
+  "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+postgres = ["asyncpg>=0.30"]
+e2b = ["e2b>=2.0"]
+redis = ["redis>=5.0"]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.24"]
+
+[project.urls]
+Homepage = "https://github.com/iwrs712/runlet"
+Repository = "https://github.com/iwrs712/runlet"
+Issues = "https://github.com/iwrs712/runlet/issues"
+
+[tool.setuptools.packages.find]
+include = ["runlet*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"

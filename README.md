@@ -1,0 +1,412 @@
+# Runlet
+
+[![CI](https://github.com/iwrs712/runlet/actions/workflows/ci.yml/badge.svg)](https://github.com/iwrs712/runlet/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**Durable execution for tool-using LLM agents.**
+
+Runlet is the control plane between a chat UI and a sandbox: an event-sourced
+turn log, a tool loop, a reconnectable SSE tail, and crash recovery that resumes
+a turn from its last checkpoint instead of losing it. It is extracted from
+Runlet's production multi-tenant agent control plane and ships with pluggable
+models (OpenAI-compatible), sandboxes (E2B or local), tools and event buses.
+
+```text
+HTTP / SSE clients
+  │  POST /turns  POST /steer  POST /cancel        GET /events  GET /stream
+  ▼
+Runlet
+  ├─ RunletStore   PostgreSQL or SQLite: conversations, events, suspensions,
+  │                checkpoints, execution leases
+  ├─ EventBus      in-process bounded fan-out, or Redis Pub/Sub for many processes
+  ├─ Turn runner   admission → model call ∥ sandbox preparation → ToolLoop
+  │                → durable events + live frames
+  ├─ Tools         sandbox toolbox (bash, read, write, edit, glob, grep), ask_user,
+  │                your tools/providers (pydantic schemas, validation, retries)
+  └─ Sandbox       SandboxProvider: E2B (official SDK) or LocalSandbox (dev/tests)
+```
+
+## Why Runlet
+
+- **Turns are durable records, not in-memory loops.** Every event has a
+  per-conversation `seq` assigned under the row lock; a retried turn is
+  idempotent and a crash resumes from the last checkpoint.
+- **One subscription per conversation.** Replay after the cursor, a `state`
+  frame, then live deltas and durable events. Reconnects resume with
+  `Last-Event-ID`; a lost live frame is recovered by a database catch-up.
+- **Tools are first-class contracts.** Pydantic or JSON Schema definitions are
+  sent to the model and validated before execution; bad arguments are retried
+  and pruned from history; failures are fingerprinted so a loop is reminded once
+  and then stopped.
+- **Humans can interrupt.** A tool suspends the turn into `awaiting_input`; the
+  next message resumes that same tool call without re-running previous tools.
+- **The edges are protocols.** Swap the model client, sandbox provider, event
+  bus, tool providers, event vocabulary or lifecycle hooks without touching the
+  loop.
+
+## Installation
+
+```bash
+# from this repository
+git clone https://github.com/iwrs712/runlet.git
+cd runlet
+uv venv && uv sync --extra dev            # or: pip install -e ".[dev]"
+
+# extras
+pip install -e ".[e2b]"                   # E2B sandboxes (official SDK)
+pip install -e ".[postgres]"              # asyncpg
+pip install -e ".[redis]"                 # Redis Pub/Sub event bus
+```
+
+Requires Python 3.11+. SQLite and the local sandbox are used by default, so
+nothing beyond the base dependencies is needed to run the examples and tests.
+
+### Try it offline (no API key)
+
+```bash
+python examples/offline_demo.py    # real kernel + local sandbox, scripted model
+python examples/approval_flow.py   # ask_user suspends the turn; the answer resumes it
+python examples/custom_tools.py    # pydantic tool schema + billing/settlement hooks
+python examples/recovery_demo.py   # process dies mid-tool; a new one resumes it
+python examples/http_server.py --offline   # HTTP API + SSE on :8000
+python -m pytest                   # full suite, no network
+```
+
+### Real model and E2B sandbox
+
+```bash
+export OPENAI_API_KEY=...                    # any OpenAI-compatible endpoint
+export RUNLET_MODEL_BASE_URL=http://localhost:4000/v1
+export RUNLET_MODEL=my-model
+export E2B_API_KEY=...                       # https://e2b.dev (only for --sandbox e2b)
+
+python examples/coding_agent.py "Create hello.py that prints hello, run it, and report the output."
+python examples/coding_agent.py --sandbox e2b --e2b-template base "Build a tiny HTTP API and test it with curl."
+```
+
+`coding_agent.py` streams the turn to your terminal, executes tools in the
+sandbox, prints tool calls and assistant messages, and waits for an answer when
+the agent asks a question. Use `--sandbox local` (default) to run tools in a
+temporary directory on this machine.
+
+| Environment variable | Used by | Purpose |
+|---|---|---|
+| `RUNLET_MODEL` | `OpenAIChatClient` | model name (overridden per conversation by `metadata["model"]`) |
+| `RUNLET_MODEL_BASE_URL` / `OPENAI_BASE_URL` | `OpenAIChatClient` | OpenAI-compatible base URL (default `https://api.openai.com/v1`) |
+| `OPENAI_API_KEY` | `OpenAIChatClient` | bearer token sent to the model endpoint |
+| `E2B_API_KEY` | `E2BSandboxProvider` | E2B cloud credential (read by the `e2b` SDK) |
+
+## Embedding Runlet
+
+```python
+from runlet import Runlet, RunletConfig, LocalSandboxProvider, OpenAIChatClient
+
+kernel = Runlet(RunletConfig(
+    database_url="sqlite+aiosqlite:///./agent.db",   # or postgresql+asyncpg://...
+    model=OpenAIChatClient(base_url="http://localhost:4000/v1", model="my-model"),
+    sandbox=LocalSandboxProvider(),                  # or E2BSandboxProvider()
+    system_prompt="You are a helpful coding agent.",
+))
+await kernel.start()                                 # creates tables + recovers stale turns
+
+conv = await kernel.create_conversation(title="my task")
+submitted = await kernel.submit_turn(conv["id"], "Write a file and run it.")
+async for frame in kernel.stream(conv["id"], after=submitted["accepted_sequence"] - 1):
+    ...                                              # SSE frames: durable events + live deltas
+```
+
+### HTTP + SSE server
+
+```python
+from runlet import create_app
+
+app = create_app(kernel)        # uvicorn app:app --port 8000
+```
+
+`examples/http_server.py` wraps this, including an `--offline` echo model so the
+API can be tried without credentials:
+
+```bash
+python examples/http_server.py --offline
+# in another shell:
+CID=$(curl -s -X POST localhost:8000/conversations -H 'content-type: application/json' -d '{}' \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -s -X POST localhost:8000/conversations/$CID/turns \
+     -H 'content-type: application/json' -d '{"text":"hello"}'
+curl -N localhost:8000/conversations/$CID/stream
+```
+
+| Method | Path | Meaning |
+|---|---|---|
+| `POST` | `/conversations` | create (`201`); optional `title`, `working_dir`, `metadata` |
+| `GET` | `/conversations` | list |
+| `GET` | `/conversations/{id}` | one conversation + derived `state` |
+| `POST` | `/conversations/{id}/turns` | admit a turn (`text`, optional `turn_id`, `input`); idempotent on `turn_id` |
+| `POST` | `/conversations/{id}/steer` | join the running turn (`text`, optional `steer_id`) |
+| `POST` | `/conversations/{id}/cancel` | record a durable stop; interrupts the local run |
+| `GET` | `/conversations/{id}/events` | durable events (`after`, `limit`, `turn_id`) |
+| `GET` | `/conversations/{id}/stream` | SSE: replay after cursor, `state` frame, live frames (`Last-Event-ID` supported) |
+| `POST` | `/maintenance/recover` | run one recovery pass (`{"recovered": n}`) |
+| `GET` | `/health` | liveness |
+
+Conflicts are `409` (`turn_in_progress`, reusing a `turn_id` across
+conversations, steering with no running turn); a missing conversation is `404`.
+
+## Core concepts
+
+### Events
+
+Durable events carry `{seq, turn_id, kind, role, at, data}`:
+
+| kind | data |
+|---|---|
+| `turn.started` | `input: {type: "message" \| "answer", text, ...}` |
+| `message` | `text`, `reasoning`, `final` |
+| `tool` | `call_id`, `name`, `input`, `status` (`running` / `ok` / `error` / `rejected`), `output`, `duration_ms` |
+| `steer` | `steer_id`, `text` |
+| `question` | `kind`, `call_id`, `questions` (the payload the parking tool suspended with) |
+| `turn.ended` | `outcome` (`completed` / `awaiting_input` / `failed` / `cancelled` / `interrupted`), `reason`, `detail`, `usage`, `timings` |
+| `compaction` | reserved for context compaction |
+
+Live frames carry no `seq`: `delta.text`, `delta.reasoning`, `tool.started`,
+`notice`, `state`.
+
+Extend the vocabulary per kernel:
+
+```python
+from runlet import RunletConfig, Vocabulary
+
+vocab = Vocabulary().extended(durable={"artifact"}, live={"progress"})
+kernel = Runlet(RunletConfig(vocabulary=vocab, ...))
+await kernel.append_event(conv_id, "artifact", turn_id=turn_id, data={"path": "out.md"})
+```
+
+### Tools
+
+```python
+from pydantic import BaseModel, Field
+from runlet import FunctionToolProvider, RunletConfig, tool
+
+class DeployArgs(BaseModel):
+    service: str = Field(description="service name")
+
+@tool(args_model=DeployArgs)
+async def deploy(args, context):
+    """Deploy one service."""          # schema + description go to the model
+    return f"deployed {args['service']}"
+
+kernel = Runlet(RunletConfig(
+    model=...,
+    providers=[FunctionToolProvider([deploy])],
+))
+```
+
+A tool returns a string, a mapping (`{"content": ..., "is_error": ...}`), or a
+`ToolResult`. Raising an exception becomes a failed tool result. To pause for
+the human:
+
+```python
+from runlet import suspend
+
+answer = suspend(context.tool_call_id, {"kind": "confirm", "question": "Proceed?"})
+```
+
+Validation uses the same JSON Schema sent to the model; harmless scalar
+coercions (`"5"` → `5`) are normalized first. Calls whose arguments fail
+validation are returned to the model to retry but never written to the durable
+transcript or later requests. See `examples/custom_tools.py` and
+`examples/approval_flow.py`.
+
+### Sandboxes
+
+`SandboxProvider` has two methods: `create(conversation_id, metadata)` and
+`connect(sandbox_id)`. The kernel stores the returned sandbox id in the
+conversation metadata, reconnects on the next turn (and after a restart), and
+creates a fresh one if the old one is gone. The model call starts immediately;
+the sandbox prepares beside it, and only a tool call waits for preparation. A
+preparation failure fails the turn as `workspace_unavailable` without losing
+the model response.
+
+**E2B** (`runlet.e2b_sandbox.E2BSandboxProvider`):
+
+```python
+from runlet import Runlet, RunletConfig
+from runlet.e2b_sandbox import E2BSandboxProvider
+
+kernel = Runlet(RunletConfig(
+    model=...,
+    sandbox=E2BSandboxProvider(template="base", timeout=1800),  # E2B_API_KEY from env
+))
+```
+
+It uses `AsyncSandbox.create` / `AsyncSandbox.connect` / `commands.run` /
+`files.*` from the official `e2b` package (the `e2b` extra; imported lazily).
+The default working directory is `/home/user/workspace`. Set
+`pause_on_close=True` to pause instead of kill on `close()`. The adapter is
+covered by tests against a fake SDK; supply real `E2B_API_KEY` for live
+sandboxes.
+
+**Local** (`LocalSandboxProvider(root_dir=None)`): one temporary directory per
+conversation (or under `root_dir`, which also makes sandboxes reconnectable
+after a restart). File tools use logical paths (`/workspace/src/app.py`);
+commands run in the real host directory, so `pwd` shows the host path. It is a
+development and test convenience, **not** a security boundary.
+
+Built-in sandbox tools: `bash`, `read`, `write`, `edit`, `glob`, `grep`, plus
+`ask_user` when enabled.
+
+### Models
+
+`ModelClient` is a streaming protocol:
+
+```python
+async for item in client.stream(messages, tools, model=..., system_prompt=...):
+    # {"type": "text_delta", "content": str}
+    # {"type": "reasoning_delta", "content": str}
+    # {"type": "tool_call_delta", "index": int, "id": str, "name": str, "arguments": str}
+    # {"type": "done", "message": {...}, "usage": {...}, "model": str}
+```
+
+`OpenAIChatClient` implements it for any OpenAI-compatible
+`/chat/completions`. Throttling (429, honors `Retry-After` with exponential
+backoff) and upstream transport failures (5xx, dropped streams, timeouts) are
+classified separately and retried on their own budgets
+(`RunletConfig.model_retry`); 4xx errors are not retried. `ScriptedModel` in
+`runlet.testing` drives deterministic tests.
+
+## Durable execution and recovery
+
+A turn is an attempted execution under a lease:
+
+- Admission reserves `running_turn_id` and a lease (`lease_owner`,
+  `lease_expires_at`). The runner heartbeats it (`heartbeat_seconds`). A local
+  run that loses its lease stops itself.
+- After every model round and every tool round the loop writes a checkpoint
+  (`phase`: `tools` or `guard`; `before_model` exists while the first model call
+  is in flight): the messages, `continue_required`, nudges, failure streak,
+  transient call ids, workspace-mutated flag and steer cursor.
+- `Runlet.recover_stale()` (called by `start()`, every `recovery_interval`
+  seconds, or `POST /maintenance/recover`) selects running turns with an expired
+  lease and claims each with one conditional `UPDATE`. Then:
+  - **phase `before_model`** → the same request is sent to the model again
+    (model calls have no side effects; hooks receive a stable turn/call id so a
+    billing hook can deduplicate by it);
+  - **phase `tools`** → any call with a terminal `tool` event is restored from
+    that event; a call with a `running` event and no terminal is closed as
+    `tool_interrupted` and **not re-run** (at-most-once for started side
+    effects); a call the model requested but that never started is executed now;
+  - **phase `guard`** → the loop continues at the guard (which re-enters the
+    model after a tool round, or runs the finish check before completing).
+- A turn parked as `awaiting_input` is resumed by the next `submit_turn`
+  (automatically typed `answer`); the stored `LoopSnapshot` re-enters only the
+  suspended tool call with the human's answer. Other tools that already ran are
+  served from the snapshot's `done` map.
+- Cancelling marks `cancel_turn_id` durably and signals the local run; other
+  processes observe the durable flag within a polling tick.
+
+`recover_stale()` accepts `now=` for tests and deterministic operators. A turn
+that cannot be recovered can be cancelled via `POST /cancel` (its
+`cancel_turn_id` stops any resuming run). `examples/recovery_demo.py`
+demonstrates the whole flow.
+
+## Hooks
+
+```python
+from runlet import Hooks, RunletConfig
+
+async def charge(conversation_id, turn_id, call_id, model, usage):
+    # idempotent fact id, e.g. f"{turn_id}:{call_id}"
+    ...
+
+async def settled(conversation_id, turn_id, outcome, reason, detail, usage, timings):
+    ...
+
+kernel = Runlet(RunletConfig(
+    model=...,
+    hooks=Hooks(on_model_call=charge, on_turn_end=settled),
+))
+```
+
+Hook errors are logged and never fail a turn.
+
+## Running on several processes
+
+Events and checkpoints live in PostgreSQL, so any process can serve a stream and
+recover another process's turn after its lease expires. For live frames across
+processes use the Redis bus (one Pub/Sub subscription per process, the same
+design as production):
+
+```python
+from runlet import Runlet, RunletConfig, RedisEventBus
+
+bus = await RedisEventBus.create("redis://localhost:6379/0")
+kernel = Runlet(RunletConfig(
+    database_url="postgresql+asyncpg://...",
+    bus=bus,
+    model=...,
+))
+```
+
+Durable events are still read from PostgreSQL; Pub/Sub only carries the tail,
+so a dropped frame costs latency, never an event.
+
+## Design notes and what is left out
+
+Runlet is the kernel only. Product features from the production Runlet control
+plane live in the application layer and are intentionally not included:
+
+- The three-phase owner loop (general → PRD review → coding), its prompts and
+  control tools; this package runs one tool loop per turn.
+- Subagents (`spawn_agent`, `defer_completion`, synthetic result turns).
+- Context compaction, memory extraction, trajectory replay, prompt management.
+- Artifacts, git version snapshots, library sync, preview journal and app
+  publishing.
+- Billing/credits, authentication/tenancy, OpenTelemetry/Langfuse tracing.
+- Early tool execution (`TOOL_EXECUTION_MODE=early`); concurrent read-only
+  batching is included.
+- Cross-turn history projection keeps the dialogue (user texts, final assistant
+  messages, questions and steer messages), not old tool rounds.
+
+The seams to add each are present: `Hooks` for billing/metrics, tool providers
+for new tools, `Vocabulary` for new events, `SandboxProvider` and
+`ModelClient` for other backends, `EventBus` for another transport.
+
+## Repository layout
+
+```text
+runlet/
+  events.py          event vocabulary, envelopes, SSE framing
+  store.py           SQLAlchemy models + RunletStore (admission, leases, checkpoints)
+  bus.py             in-process event bus; bus_redis.py: Redis Pub/Sub bus
+  model.py           ModelClient protocol, OpenAI-compatible streaming client, retry policy
+  tools.py           ToolDefinition/ToolResult/ToolRegistry, @tool, pydantic schemas
+  executor.py        durable tool(running)/tool(ok|error) events, argument retry pruning
+  loop.py            ToolLoop state machine, suspensions, guardrails, finish check
+  guardrails.py      failure fingerprint/streak, continuation nudges, safety fuses
+  providers.py       ask_user (suspension showcase)
+  sandbox.py         Sandbox protocol + LocalSandboxProvider
+  e2b_sandbox.py     E2BSandboxProvider (official e2b SDK, lazy import)
+  sandbox_tools.py   bash/read/write/edit/glob/grep over Sandbox
+  runner.py          Runlet: admission, execution, recovery, hooks
+  server.py          FastAPI app factory + SSE stream
+  testing.py         ScriptedModel and wait helpers
+examples/            offline_demo, approval_flow, custom_tools, recovery_demo,
+                     http_server, coding_agent
+tests/               store, loop, sandbox, E2B adapter, model client, recovery, server
+.github/workflows/   CI: pytest + offline demo on Python 3.11–3.13
+```
+
+## Contributing
+
+Issues and pull requests are welcome. Keep tests offline and deterministic
+(`ScriptedModel` + `LocalSandboxProvider`), and run:
+
+```bash
+python -m pytest -q
+python examples/offline_demo.py
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

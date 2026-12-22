@@ -1,0 +1,222 @@
+"""Tool execution and the durable ``tool`` events it reports.
+
+A tool call is recorded durably under one ``call_id``: ``tool`` with
+``status = running`` when it starts, and ``tool`` with its terminal status when
+it ends. A call whose arguments fail schema validation is a retry, not a step of
+the task: it is logged and returned to the model, but never written to the
+durable transcript, so neither the rest of this turn nor a later turn sees it.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
+
+from . import events as ev
+from .control import ControlFlow
+from .messages import ARGUMENT_ERROR_TYPES
+from .tools import ToolCall, ToolContext, ToolDefinition, ToolRegistry, ToolResult
+
+logger = logging.getLogger(__name__)
+
+EventEmitter = Callable[..., Awaitable[None]]
+FailureObserver = Callable[[dict[str, Any]], None]
+
+
+class ToolExecutor:
+    """Execute registry calls and report each one as the turn's events."""
+
+    def __init__(
+        self,
+        *,
+        registry: ToolRegistry,
+        context: ToolContext,
+        emit: EventEmitter,
+        ensure_active: Callable[[], None],
+        before_tool: Callable[[], Awaitable[None]] | None = None,
+        finish_check_command: str | None = None,
+        stats: dict[str, Any] | None = None,
+        on_failure: FailureObserver | None = None,
+    ) -> None:
+        self._registry = registry
+        self._context = context
+        self._emit = emit
+        self._ensure_active = ensure_active
+        self.before_tool = before_tool
+        self.finish_check_command = finish_check_command
+        self.stats = stats if stats is not None else {}
+        self.stats.setdefault("workspace_mutated", False)
+        self.stats.setdefault("tool_calls", 0)
+        self.stats.setdefault("tool_ms", 0.0)
+        self._on_failure = on_failure
+        self._prefetched: dict[str, str] = {}
+
+    @property
+    def definitions(self) -> Sequence[ToolDefinition]:
+        return self._registry.snapshot_definitions
+
+    @property
+    def stop_requested(self) -> bool:
+        return False
+
+    @property
+    def workspace_mutated(self) -> bool:
+        return bool(self.stats.get("workspace_mutated"))
+
+    def note_workspace_mutated(self) -> None:
+        self.stats["workspace_mutated"] = True
+
+    def prefetch(self, call_id: str, content: str) -> None:
+        self._prefetched[call_id] = content
+
+    def take_prefetched(self) -> dict[str, str]:
+        result = dict(self._prefetched)
+        self._prefetched.clear()
+        return result
+
+    def clear_prefetched(self) -> None:
+        self._prefetched.clear()
+
+    async def _record(
+        self,
+        *,
+        call_id: str,
+        name: str,
+        arguments: Any,
+        output: Any,
+        status: str,
+        duration_ms: int = 0,
+    ) -> None:
+        await self._emit(
+            ev.TOOL,
+            call_id=call_id,
+            name=name,
+            input=arguments,
+            output=output,
+            status=status,
+            duration_ms=duration_ms,
+        )
+
+    def _notify_failure(self, name: str, error_type: str | None, message: Any) -> None:
+        if self._on_failure is not None:
+            self._on_failure(
+                {
+                    "tool": name,
+                    "error_type": error_type,
+                    "message": message if isinstance(message, str) else str(message),
+                }
+            )
+
+    async def invoke(self, call: ToolCall) -> str:
+        self._ensure_active()
+        if self.before_tool is not None:
+            await self.before_tool()
+        arguments = dict(call.arguments)
+        call_id = call.id
+        started = time.perf_counter()
+        definition = next(
+            (item for item in self._registry.snapshot_definitions if item.name == call.name), None
+        )
+        if definition is None or not definition.read_only:
+            self.stats["workspace_mutated"] = True
+        validated, validation_error = self._registry.validate(call.name, arguments)
+        if validation_error is not None:
+            error_type = str(validation_error.get("error_type") or "schema_validation_error")
+            self._notify_failure(
+                call.name,
+                error_type,
+                validation_error.get("error") or "Invalid tool arguments",
+            )
+            if error_type in ARGUMENT_ERROR_TYPES:
+                logger.warning(
+                    "rejected invalid tool call tool=%s error_type=%s errors=%s",
+                    call.name,
+                    error_type,
+                    json.dumps(validation_error.get("validation_errors") or [], ensure_ascii=False),
+                    extra={
+                        "conversation_id": self._context.conversation_id,
+                        "turn_id": self._context.turn_id,
+                        "call_id": call_id,
+                    },
+                )
+            else:
+                await self._record(
+                    call_id=call_id,
+                    name=call.name,
+                    arguments=arguments,
+                    output={
+                        "reason": "invalid_tool_arguments",
+                        "validation_errors": validation_error.get("validation_errors", []),
+                    },
+                    status=ev.TOOL_REJECTED,
+                )
+            return json.dumps(validation_error, ensure_ascii=False)
+
+        await self._emit(
+            ev.TOOL,
+            call_id=call_id,
+            name=call.name,
+            input=validated,
+            status=ev.TOOL_RUNNING,
+        )
+        tool_started = time.perf_counter()
+        try:
+            result = await self._registry.call(
+                call.name, validated or {}, self._context.with_call(call_id)
+            )
+        except ControlFlow:
+            # A suspending tool parks the turn; the loop re-raises the control
+            # flow, so the ``tool`` event is completed when it resumes.
+            self._record_tool_time(tool_started)
+            raise
+        except Exception as exc:
+            self._record_tool_time(tool_started)
+            raise
+        duration_ms = max(0, round((time.perf_counter() - tool_started) * 1000))
+        self._record_tool_time(tool_started)
+        if result.defer_completion and not result.is_error:
+            return result.as_model_message()
+        result_dict = result.as_dict()
+        if result.is_error:
+            self._notify_failure(
+                call.name,
+                result_dict.get("error_type"),
+                result_dict.get("content") or result_dict.get("error") or "Tool failed",
+            )
+        await self._record(
+            call_id=call_id,
+            name=call.name,
+            arguments=validated,
+            output=result_dict,
+            status=ev.TOOL_ERROR if result.is_error else ev.TOOL_OK,
+            duration_ms=duration_ms,
+        )
+        return result.as_model_message()
+
+    def _record_tool_time(self, started: float) -> None:
+        elapsed = max(0.0, time.perf_counter() - started)
+        self.stats["tool_ms"] = float(self.stats.get("tool_ms") or 0.0) + elapsed * 1000.0
+        self.stats["tool_calls"] = int(self.stats.get("tool_calls") or 0) + 1
+
+    async def reject(self, call: ToolCall, *, reason: str) -> str:
+        self._ensure_active()
+        result = ToolResult(
+            content=f"Tool call was not executed: {reason}",
+            details={"tool_name": call.name, "reason": reason},
+            is_error=True,
+            error_type="tool_call_rejected",
+        )
+        await self._record(
+            call_id=call.id,
+            name=call.name,
+            arguments=dict(call.arguments),
+            output={"reason": reason},
+            status=ev.TOOL_REJECTED,
+        )
+        return result.as_model_message()
+
+
+__all__ = ["ToolExecutor"]
