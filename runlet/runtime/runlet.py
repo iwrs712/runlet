@@ -24,7 +24,7 @@ from ..ports.storage import (
 )
 from ..tools.providers import AskUserProvider
 from ..tools.sandbox_tools import SandboxToolProvider
-from .config import RunletConfig
+from .config import RunletConfig, call_hook
 from .turn import TurnRunner, settle_turn
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,7 @@ class Runlet:
                 run.task.cancel()
         if runs:
             await asyncio.gather(*(run.task for run in runs), return_exceptions=True)
+        await call_hook(self.config, "on_shutdown")
         aclose = getattr(self.model, "aclose", None)
         if callable(aclose):
             try:

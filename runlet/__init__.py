@@ -13,6 +13,15 @@ from .core import events
 from .adapters.bus.memory import InMemoryEventBus
 from .adapters.bus.redis import RedisEventBus
 from .adapters.http.server import create_app
+from .adapters.observability import create_langfuse_hooks, create_otel_hooks
+from .adapters.mcp import (
+    MCPError,
+    MCPServerConfig,
+    MCPServerStatus,
+    MCPToolCatalog,
+    MCPToolProvider,
+    create_mcp_tool_name,
+)
 from .adapters.models.openai import OpenAIChatClient, normalize_usage
 from .adapters.sandboxes.e2b import E2BSandbox, E2BSandboxProvider
 from .adapters.sandboxes.local import LocalSandbox, LocalSandboxProvider
@@ -56,7 +65,7 @@ from .ports.storage import (
     TurnIdConflict,
     TurnInProgress,
 )
-from .runtime import Hooks, Runlet, RunletConfig
+from .runtime import Agent, Hooks, ModelSpec, Runlet, RunletConfig, SandboxSpec, combine_hooks
 from .tools.executor import RegistryToolExecutor
 from .tools.providers import AskUserProvider
 from .tools.registry import (
@@ -68,10 +77,24 @@ from .tools.registry import (
     tool,
 )
 from .tools.sandbox_tools import SandboxToolProvider
+from .tools.todo import TodoProvider
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "create_otel_hooks",
+    "create_langfuse_hooks",
+    "SandboxSpec",
+    "ModelSpec",
+    "Agent",
+    "create_mcp_tool_name",
+    "combine_hooks",
+    "TodoProvider",
+    "MCPToolProvider",
+    "MCPToolCatalog",
+    "MCPServerStatus",
+    "MCPServerConfig",
+    "MCPError",
     "Admission",
     "AskUserProvider",
     "BaseToolProvider",

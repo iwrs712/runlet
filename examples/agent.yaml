@@ -1,0 +1,43 @@
+# Example declaration for `python examples/declarative_agent.py --yaml examples/agent.yaml "task"`.
+# Credentials come from the environment (OPENAI_API_KEY, E2B_API_KEY, LANGFUSE_*, OTEL_*).
+name: coding-agent
+instructions: |
+  You are a concise coding agent working inside a sandbox workspace.
+  Use the sandbox tools (bash, read, write, edit, glob, grep) to inspect and change the workspace.
+  Use the todo tool to track multi-step work and mark every item done when it is finished.
+  Verify changes by running them; when done, summarize what changed and how you verified it.
+
+model:
+  name: gpt-4o-mini
+  base_url: http://localhost:4000/v1
+  api_key_env: OPENAI_API_KEY
+
+sandbox:
+  type: e2b                 # "local" for a temporary directory on this machine, "none" to disable
+  template: base
+  timeout: 1800
+
+tools:
+  - sandbox                 # bash, read, write, edit, glob, grep
+  - todo
+  - ask_user
+
+# MCP servers are exposed to the model as mcp__<server>_<tool>.
+# mcp_servers:
+#   - name: docs
+#     url: http://localhost:49984/mcp
+#     headers:
+#       authorization: Bearer ${DOCS_TOKEN}
+#   - name: filesystem
+#     transport: stdio
+#     command: npx
+#     args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+
+database_url: sqlite+aiosqlite:///./agent.yaml.db
+recovery_interval: 30
+
+# Optional observability (off by default):
+# otel:
+#   service_name: coding-agent          # endpoint from OTEL_EXPORTER_OTLP_ENDPOINT
+#   endpoint: http://localhost:4318
+# langfuse: true                         # keys from LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY

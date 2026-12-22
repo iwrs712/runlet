@@ -41,6 +41,7 @@ from ..tools.registry import ToolRegistry
 from .config import RunletConfig, call_hook
 from .history import project_history
 from .recovery import ensure_recovered_message, recover_turn_tools
+from .state import StoreConversationState
 
 logger = logging.getLogger(__name__)
 
@@ -269,8 +270,14 @@ class TurnRunner:
         )
         await self.bus.publish(self.conversation_id, event.to_dict())
 
-    async def _call_hook(self, name: str, **kwargs: Any) -> None:
-        await call_hook(self.config, name, **kwargs)
+    async def _call_hook(self, hook_name: str, **kwargs: Any) -> None:
+        await call_hook(self.config, hook_name, **kwargs)
+
+    async def _on_tool_start(self, **kwargs: Any) -> None:
+        await self._call_hook("on_tool_start", **kwargs)
+
+    async def _on_tool_end(self, **kwargs: Any) -> None:
+        await self._call_hook("on_tool_end", **kwargs)
 
     async def _heartbeat(self) -> None:
         lease = max(0.2, float(self.config.lease_seconds))
@@ -386,6 +393,7 @@ class TurnRunner:
         served_model: str | None = None
         visible_parts: list[str] = []
         reasoning_parts: list[str] = []
+        call_duration_ms = 0.0
         while True:
             self._ensure_active()
             visible_parts = []
@@ -428,9 +436,8 @@ class TurnRunner:
 
             try:
                 await _await_cancellable(consume_once(), self.signal)
-                self.model_stats["llm_ms"] = float(self.model_stats.get("llm_ms") or 0.0) + (
-                    time.perf_counter() - attempt_started
-                ) * 1000.0
+                call_duration_ms = (time.perf_counter() - attempt_started) * 1000.0
+                self.model_stats["llm_ms"] = float(self.model_stats.get("llm_ms") or 0.0) + call_duration_ms
                 break
             except (TurnCancelled, asyncio.CancelledError):
                 raise
@@ -471,15 +478,6 @@ class TurnRunner:
         for key, value in usage.items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 self.usage_totals[str(key)] = self.usage_totals.get(str(key), 0) + int(value)
-        await self._call_hook(
-            "on_model_call",
-            conversation_id=self.conversation_id,
-            turn_id=self.turn_id,
-            call_id=call_id,
-            model=served_model or self.model_name or "",
-            usage=dict(usage),
-        )
-
         content = visible_text(str(message.get("content") or ""))
         reasoning = "".join(reasoning_parts) or None
         raw_calls = message.get("tool_calls")
@@ -498,6 +496,18 @@ class TurnRunner:
         assistant: dict[str, Any] = {"role": "assistant", "content": content}
         if calls:
             assistant["tool_calls"] = calls
+
+        await self._call_hook(
+            "on_model_call",
+            conversation_id=self.conversation_id,
+            turn_id=self.turn_id,
+            call_id=call_id,
+            model=served_model or self.model_name or "",
+            usage=dict(usage),
+            duration_ms=round(call_duration_ms, 3),
+            input=messages,
+            output={"content": content, "tool_calls": calls},
+        )
 
         continue_required = await self.registry.continuation_required(self.tool_context)
         if not continue_required:
@@ -596,6 +606,7 @@ class TurnRunner:
                 turn_id=turn_id,
                 working_dir=conversation.working_dir,
                 signal=signal,
+                state=StoreConversationState(self.store),
                 metadata={"started_seq": started.seq or 0},
             )
             self.tool_context = tool_context
@@ -618,6 +629,8 @@ class TurnRunner:
                 before_tool=self._before_tool if self.config.sandbox is not None else None,
                 finish_check_command=self.config.finish_check_command,
                 stats=self.tool_stats,
+                on_tool_start=self._on_tool_start,
+                on_tool_end=self._on_tool_end,
             )
             self.executor = executor
             self.model_name = self._model_name()

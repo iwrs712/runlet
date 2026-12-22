@@ -11,6 +11,14 @@ from typing import Any, Protocol
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+class ConversationState(Protocol):
+    """Small key/value slice of durable conversation metadata for tools."""
+
+    async def get(self, conversation_id: str, key: str, default: Any = None) -> Any: ...
+
+    async def set(self, conversation_id: str, key: str, value: Any) -> None: ...
+
+
 @dataclass(frozen=True)
 class ToolCall:
     """A validated model request to execute one visible tool."""
@@ -31,6 +39,8 @@ class ToolContext:
     signal: Any | None = None
     #: The conversation's sandbox, attached once preparation finished.
     sandbox: Any | None = None
+    #: Durable per-conversation state for tools such as todo.
+    state: ConversationState | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def is_cancelled(self) -> bool:
@@ -144,6 +154,7 @@ class ToolExecutor(Protocol):
 
 __all__ = [
     "BaseToolProvider",
+    "ConversationState",
     "EventCallback",
     "ToolCall",
     "ToolContext",

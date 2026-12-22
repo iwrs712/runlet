@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 EventEmitter = Callable[..., Awaitable[None]]
 FailureObserver = Callable[[dict[str, Any]], None]
+HookCallback = Callable[..., Awaitable[None]]
 
 
 class RegistryToolExecutor:
@@ -41,6 +42,8 @@ class RegistryToolExecutor:
         finish_check_command: str | None = None,
         stats: dict[str, Any] | None = None,
         on_failure: FailureObserver | None = None,
+        on_tool_start: HookCallback | None = None,
+        on_tool_end: HookCallback | None = None,
     ) -> None:
         self._registry = registry
         self._context = context
@@ -53,6 +56,8 @@ class RegistryToolExecutor:
         self.stats.setdefault("tool_calls", 0)
         self.stats.setdefault("tool_ms", 0.0)
         self._on_failure = on_failure
+        self._on_tool_start = on_tool_start
+        self._on_tool_end = on_tool_end
         self._prefetched: dict[str, str] = {}
 
     @property
@@ -80,6 +85,14 @@ class RegistryToolExecutor:
 
     def clear_prefetched(self) -> None:
         self._prefetched.clear()
+
+    async def _hook(self, callback: HookCallback | None, **kwargs: Any) -> None:
+        if callback is None:
+            return
+        try:
+            await callback(**kwargs)
+        except Exception:  # noqa: BLE001 - hooks never fail a tool call
+            logger.warning("tool hook failed", exc_info=True)
 
     async def _record(
         self,
@@ -117,15 +130,32 @@ class RegistryToolExecutor:
             await self.before_tool()
         arguments = dict(call.arguments)
         call_id = call.id
-        started = time.perf_counter()
         definition = next(
             (item for item in self._registry.snapshot_definitions if item.name == call.name), None
         )
+        read_only = bool(definition.read_only) if definition is not None else False
         if definition is None or not definition.read_only:
             self.stats["workspace_mutated"] = True
+        hook_base = {
+            "conversation_id": self._context.conversation_id,
+            "turn_id": self._context.turn_id,
+            "call_id": call_id,
+            "name": call.name,
+            "read_only": read_only,
+        }
+        await self._hook(self._on_tool_start, arguments=arguments, **hook_base)
         validated, validation_error = self._registry.validate(call.name, arguments)
         if validation_error is not None:
             error_type = str(validation_error.get("error_type") or "schema_validation_error")
+            await self._hook(
+                self._on_tool_end,
+                status=ev.TOOL_REJECTED,
+                duration_ms=0,
+                error_type=error_type,
+                output=validation_error,
+                arguments=arguments,
+                **hook_base,
+            )
             self._notify_failure(
                 call.name,
                 error_type,
@@ -172,13 +202,40 @@ class RegistryToolExecutor:
             # A suspending tool parks the turn; the loop re-raises the control
             # flow, so the ``tool`` event is completed when it resumes.
             self._record_tool_time(tool_started)
+            await self._hook(
+                self._on_tool_end,
+                status=ev.TOOL_ERROR,
+                duration_ms=max(0, round((time.perf_counter() - tool_started) * 1000)),
+                error_type="suspended",
+                output=None,
+                arguments=validated or arguments,
+                **hook_base,
+            )
             raise
         except Exception as exc:
             self._record_tool_time(tool_started)
+            await self._hook(
+                self._on_tool_end,
+                status=ev.TOOL_ERROR,
+                duration_ms=max(0, round((time.perf_counter() - tool_started) * 1000)),
+                error_type=type(exc).__name__,
+                output=str(exc),
+                arguments=validated or arguments,
+                **hook_base,
+            )
             raise
         duration_ms = max(0, round((time.perf_counter() - tool_started) * 1000))
         self._record_tool_time(tool_started)
         if result.defer_completion and not result.is_error:
+            await self._hook(
+                self._on_tool_end,
+                status=ev.TOOL_OK,
+                duration_ms=duration_ms,
+                error_type=None,
+                output=result.as_dict(),
+                arguments=validated or arguments,
+                **hook_base,
+            )
             return result.as_model_message()
         result_dict = result.as_dict()
         if result.is_error:
@@ -194,6 +251,15 @@ class RegistryToolExecutor:
             output=result_dict,
             status=ev.TOOL_ERROR if result.is_error else ev.TOOL_OK,
             duration_ms=duration_ms,
+        )
+        await self._hook(
+            self._on_tool_end,
+            status=ev.TOOL_ERROR if result.is_error else ev.TOOL_OK,
+            duration_ms=duration_ms,
+            error_type=result_dict.get("error_type"),
+            output=result_dict,
+            arguments=validated or arguments,
+            **hook_base,
         )
         return result.as_model_message()
 

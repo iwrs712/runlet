@@ -2,26 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..core.events import Vocabulary
+from ..core.hooks import Hooks, combine_hooks
 from ..core.retry import RetryPolicy
 from ..core.tools import ToolProvider
 from ..ports.bus import EventBus
 from ..ports.model import ModelClient
 from ..ports.sandbox import SandboxProvider
 from ..ports.storage import Conversation, Store
-
-
-@dataclass
-class Hooks:
-    """Optional callbacks for the embedding application (billing, metrics, UI)."""
-
-    on_model_call: Callable[..., Awaitable[Any]] | None = None
-    on_turn_end: Callable[..., Awaitable[Any]] | None = None
-    on_turn_start: Callable[..., Awaitable[Any]] | None = None
 
 
 @dataclass
@@ -55,20 +48,18 @@ class RunletConfig:
     keepalive_seconds: float = 15.0
 
 
-async def call_hook(config: RunletConfig, name: str, **kwargs: Any) -> None:
+async def call_hook(config: RunletConfig, hook_name: str, **kwargs: Any) -> None:
     """Invoke one optional hook; a failing hook is logged, never raised."""
 
     if config.hooks is None:
         return
-    hook = getattr(config.hooks, name, None)
+    hook = getattr(config.hooks, hook_name, None)
     if hook is None:
         return
-    import logging
-
     try:
         await hook(**kwargs)
     except Exception:  # noqa: BLE001 - hooks never fail a turn
-        logging.getLogger(__name__).warning("%s hook failed", name, exc_info=True)
+        logging.getLogger(__name__).warning("%s hook failed", hook_name, exc_info=True)
 
 
-__all__ = ["Hooks", "RunletConfig", "call_hook"]
+__all__ = ["Hooks", "RunletConfig", "call_hook", "combine_hooks"]

@@ -101,6 +101,8 @@ uv venv && uv sync --extra dev            # or: pip install -e ".[dev]"
 
 # extras
 pip install -e ".[e2b]"                   # E2B sandboxes (official SDK)
+pip install -e ".[mcp]"                   # MCP client (official mcp SDK; Streamable HTTP + stdio)
+pip install -e ".[observability]"         # OpenTelemetry + Langfuse hooks
 pip install -e ".[postgres]"              # asyncpg
 pip install -e ".[redis]"                 # Redis Pub/Sub event bus
 ```
@@ -236,6 +238,54 @@ CORS. For your own server use `create_app(kernel, ui_dir="inspector/dist",
 cors_origins=["*"])`. When the UI is served from a different origin, build with
 `VITE_API_BASE=https://api.example.com` (e.g. in `inspector/.env.local`).
 
+## Declarative agents
+
+`Agent` describes an agent as data (Python dataclasses or YAML) and builds a
+configured `Runlet`:
+
+```yaml
+# agent.yaml — run with: python examples/declarative_agent.py --yaml agent.yaml "your task"
+name: coding-agent
+instructions: |
+  You are a concise coding agent. Use the sandbox tools to inspect and change files.
+  Track multi-step work with todo and mark every item done before answering.
+model:
+  name: gpt-4o-mini
+  base_url: http://localhost:4000/v1
+  api_key_env: OPENAI_API_KEY
+sandbox:
+  type: e2b              # "local" (temporary directory), "e2b", or "none"
+  template: base
+  timeout: 1800
+tools: [sandbox, todo, ask_user]
+mcp_servers:
+  - name: docs
+    url: http://localhost:49984/mcp
+  - name: filesystem
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+database_url: sqlite+aiosqlite:///./agent.yaml.db
+recovery_interval: 30
+# otel: {service_name: coding-agent}   # endpoint from OTEL_EXPORTER_OTLP_ENDPOINT
+# langfuse: true                       # keys from LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
+```
+
+```python
+from runlet import Agent
+
+agent = Agent.from_yaml("agent.yaml")       # or Agent.from_dict({...}) / Agent(...)
+kernel = agent.build()                      # a configured Runlet
+await kernel.start()
+```
+
+In Python, `tools` may also contain custom `@tool` objects or `ToolProvider`
+instances; `model` may be a `ModelSpec`, a mapping, a model name, or any
+`ModelClient` (tests pass `ScriptedModel` directly); `sandbox` may be a
+`SandboxSpec`, a mapping, `"local"`, `"e2b"`, `"none"`, or a `SandboxProvider`.
+`instructions_file` in YAML loads the prompt relative to the YAML file. See
+`examples/declarative_agent.py` (offline) and `examples/agent.yaml`.
+
 ## Core concepts
 
 ### Events
@@ -300,6 +350,41 @@ coercions (`"5"` → `5`) are normalized first. Calls whose arguments fail
 validation are returned to the model to retry but never written to the durable
 transcript or later requests. See `examples/custom_tools.py` and
 `examples/approval_flow.py`.
+
+
+**Built-in tools.** `tools=["sandbox", "todo", "ask_user"]` gives the model:
+
+| tool | what it does |
+|---|---|
+| `bash`, `read`, `write`, `edit`, `glob`, `grep` | sandbox toolbox over the `SandboxProvider` (file read/write, command execution, search) |
+| `todo` | conversation-scoped task list (`init` / `append` / `start` / `done` / `drop` / `block` / `unblock` / `rm` / `view`), persisted in conversation metadata; while any item is open the loop nudges the model to continue (`continuation_required`) |
+| `ask_user` | suspend the turn on a question; the answer resumes the same tool call |
+
+**MCP client.** `MCPToolProvider` connects to MCP servers through the official
+`mcp` SDK (the `mcp` extra; imported lazily). Both Streamable HTTP and stdio
+transports are supported:
+
+```python
+from runlet import MCPServerConfig, MCPToolProvider, Runlet, RunletConfig
+
+kernel = Runlet(RunletConfig(
+    model=...,
+    providers=[MCPToolProvider(servers=[
+        MCPServerConfig(name="docs", url="http://localhost:49984/mcp",
+                        headers={"authorization": "Bearer ..."}),
+        MCPServerConfig(name="filesystem", transport="stdio", command="npx",
+                        args=["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]),
+    ])],
+))
+```
+
+Server tools are exposed as `mcp__<server>_<tool>` (sanitized, lexicographically
+deterministic on collisions), their JSON Schema is preserved as-is, and
+`tools/list` is cached for 300s per server set. A failing server is isolated:
+its tools are missing for that turn while other servers still load, and
+`diagnostics()` reports each server's state. Every MCP operation is bounded by a
+timeout (default 30s, max 300s) and honors turn cancellation. See
+`examples/mcp_agent.py`.
 
 ### Sandboxes
 
@@ -392,6 +477,39 @@ that cannot be recovered can be cancelled via `POST /cancel` (its
 `cancel_turn_id` stops any resuming run). `examples/recovery_demo.py`
 demonstrates the whole flow.
 
+## Observability
+
+Both integrations are optional extras, lazy-imported, disabled unless configured,
+and never fail a turn (errors are logged and swallowed). Compose them with your
+own hooks using `combine_hooks`:
+
+```python
+from runlet import RunletConfig, combine_hooks, create_otel_hooks, create_langfuse_hooks
+
+hooks = combine_hooks(
+    create_otel_hooks(service_name="my-agent"),   # endpoint: OTEL_EXPORTER_OTLP_ENDPOINT
+    create_langfuse_hooks(environment="prod"),    # keys: LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
+    my_hooks,
+)
+kernel = Runlet(RunletConfig(model=..., hooks=hooks))
+```
+
+**OpenTelemetry** (`pip install -e ".[otel]"`): emits one `runlet.turn` span per
+turn with `runlet.model` and `runlet.tool` child spans (model, call id, token
+usage, tool name/status/error type, turn outcome/reason/timings), plus metrics
+`runlet.turns`, `runlet.turn.duration` (ms), `runlet.model.calls`,
+`runlet.model.tokens`, `runlet.model.duration`, `runlet.tool.calls` and
+`runlet.tool.duration`. `on_shutdown` (called by `Runlet.close()`) flushes and
+shuts down owned providers.
+
+**Langfuse** (`pip install -e ".[langfuse]"`): one trace (`runlet.turn`) per
+turn grouped by `conversation_id` (`session_id`), one `runlet.model` generation
+per model call (input/output/messages, model, usage details, duration), one
+`runlet.tool` observation per tool call (input/output/status/duration).
+
+In declarative agents, set `otel: true` / `langfuse: true` (or pass option
+mappings) instead of building hooks by hand. See `examples/observability.py`.
+
 ## Hooks
 
 ```python
@@ -410,7 +528,12 @@ kernel = Runlet(RunletConfig(
 ))
 ```
 
-Hook errors are logged and never fail a turn.
+Hook events: `on_turn_start`, `on_model_call` (model, usage, duration_ms,
+input, output), `on_tool_start` / `on_tool_end` (tool name, call id, arguments,
+status, duration_ms, error_type, output), `on_turn_end` (outcome, reason,
+detail, usage, timings) and `on_shutdown` (called by `Runlet.close()`). Hook
+errors are logged and never fail a turn; `combine_hooks(*hooks)` fans events out
+to several hooks and isolates each callback.
 
 ## Running on several processes
 
@@ -444,6 +567,7 @@ runlet/
     control.py           ControlFlow / Suspended / suspend / resuming
     messages.py          model/tool message envelope helpers
     tools.py             ToolCall, ToolContext, ToolDefinition, ToolResult, ToolProvider, ToolExecutor protocols
+    hooks.py             Hooks dataclass + combine_hooks fan-out
     guardrails.py        failure fingerprints/streaks, continuation nudges, safety fuses
     retry.py             model error vocabulary + RetryPolicy/backoff helpers
     loop.py              ToolLoop state machine, LoopSnapshot, suspension resume, finish check
@@ -457,21 +581,27 @@ runlet/
     executor.py          RegistryToolExecutor: durable tool events, argument retry pruning
     providers.py         AskUserProvider (suspension showcase)
     sandbox_tools.py     SandboxToolProvider: bash/read/write/edit/glob/grep
+    todo.py              TodoProvider: conversation-scoped todo list + continuation
   adapters/
     models/openai.py     OpenAIChatClient over httpx + usage normalisation
     sandboxes/local.py   LocalSandboxProvider (development and tests)
     sandboxes/e2b.py     E2BSandboxProvider (official e2b SDK, lazy import)
+    mcp.py               MCPToolProvider: Streamable HTTP / stdio MCP client (lazy mcp SDK)
+    observability/otel.py      create_otel_hooks: spans + metrics
+    observability/langfuse.py  create_langfuse_hooks: turn traces + generations
     storage/orm.py       SQLAlchemy rows
     storage/store.py     RunletStore (row-locked seq, leases, checkpoints)
     bus/memory.py        InMemoryEventBus
     bus/redis.py         RedisEventBus (one Pub/Sub per process)
     http/server.py       FastAPI app factory + SSE endpoint
   runtime/               application layer
-    config.py            RunletConfig, Hooks, call_hook
+    config.py            RunletConfig, call_hook
+    state.py             StoreConversationState (tool-visible conversation metadata)
     history.py           project_history (dialogue projection from events)
     recovery.py          checkpoint and tool-event recovery helpers
     turn.py              TurnRunner + settle_turn
     runlet.py            Runlet façade
+    agent.py             declarative Agent / ModelSpec / SandboxSpec + YAML loader
   testing.py             ScriptedModel and wait helpers
 inspector/               React + TypeScript inspector SPA (Vite)
   src/App.tsx            conversation loading, SSE stream loop, commands
@@ -483,7 +613,8 @@ inspector/               React + TypeScript inspector SPA (Vite)
   vite.config.ts         dev proxy to :8000
   screenshot.png
 examples/                offline_demo, approval_flow, custom_tools, recovery_demo,
-                         http_server, coding_agent
+                         http_server, coding_agent, declarative_agent, agent.yaml,
+                         mcp_agent, observability
 tests/                   behaviour tests + layering guards (test_layering.py)
 .github/workflows/       CI: pytest + offline demo (Python 3.11–3.13) + inspector build
 ```

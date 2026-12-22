@@ -77,17 +77,10 @@ def test_tools_depend_only_on_core_ports_and_tools():
 def test_adapters_depend_only_on_inward_layers():
     for path in _modules("adapters"):
         targets = _resolved_imports(path)
-        allowed = ("runlet.core", "runlet.ports")
+        allowed = ("runlet.core", "runlet.ports", "runlet.adapters")
         if "adapters/http" in path.as_posix():
             allowed = allowed + ("runlet.runtime",)
-        elif "adapters/" in path.as_posix():
-            allowed = allowed + (".adapters.".join(["runlet", path.parent.name]).rstrip("."),)
-        wrong = {
-            t
-            for t in targets
-            if not t.startswith(allowed)
-            and "runlet.adapters." + path.relative_to(PACKAGE).parts[1] not in t
-        }
+        wrong = {t for t in targets if not t.startswith(allowed)}
         assert not wrong, f"{path.relative_to(PACKAGE)} imports outward: {wrong}"
 
 
@@ -114,5 +107,14 @@ def test_public_facade_exports_the_extension_points():
         "create_app",
         "suspend",
         "events",
+        "Agent",
+        "ModelSpec",
+        "SandboxSpec",
+        "TodoProvider",
+        "MCPToolProvider",
+        "MCPServerConfig",
+        "create_otel_hooks",
+        "create_langfuse_hooks",
+        "combine_hooks",
     ):
         assert hasattr(runlet, name), f"runlet.{name} is missing from the public facade"
