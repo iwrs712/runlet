@@ -396,27 +396,6 @@ kernel = Runlet(RunletConfig(
 Durable events are still read from PostgreSQL; Pub/Sub only carries the tail,
 so a dropped frame costs latency, never an event.
 
-## Design notes and what is left out
-
-Runlet is the core runtime only. Product features from the production Runlet control
-plane live in the application layer and are intentionally not included:
-
-- The three-phase owner loop (general → PRD review → coding), its prompts and
-  control tools; this package runs one tool loop per turn.
-- Subagents (`spawn_agent`, `defer_completion`, synthetic result turns).
-- Context compaction, memory extraction, trajectory replay, prompt management.
-- Artifacts, git version snapshots, library sync, preview journal and app
-  publishing.
-- Billing/credits, authentication/tenancy, OpenTelemetry/Langfuse tracing.
-- Early tool execution (`TOOL_EXECUTION_MODE=early`); concurrent read-only
-  batching is included.
-- Cross-turn history projection keeps the dialogue (user texts, final assistant
-  messages, questions and steer messages), not old tool rounds.
-
-The seams to add each are present: `Hooks` for billing/metrics, tool providers
-for new tools, `Vocabulary` for new events, `SandboxProvider` and
-`ModelClient` for other backends, `EventBus` for another transport.
-
 ## Repository layout
 
 ```text
