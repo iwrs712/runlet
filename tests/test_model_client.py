@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 import pytest
 
-from runlet.model import (
+from runlet import (
     ModelRequestError,
     ModelThrottledError,
     ModelTransportError,

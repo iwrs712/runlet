@@ -36,8 +36,7 @@ from .messages import (
     parse_tool_call,
     tool_result_payload,
 )
-from .executor import ToolExecutor
-from .tools import ToolCall
+from .tools import ToolCall, ToolExecutor
 
 _END = "__end__"
 

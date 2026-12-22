@@ -15,8 +15,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .sandbox import MAX_TOOL_OUTPUT, resolve_workspace_path
-from .tools import BaseToolProvider, ToolContext, ToolDefinition, ToolResult, schema_from_pydantic
+from ..core.tools import BaseToolProvider, ToolContext, ToolDefinition, ToolResult
+from ..ports.sandbox import MAX_TOOL_OUTPUT, resolve_workspace_path
+from .registry import schema_from_pydantic
 
 MAX_READ_LINES = 2_000
 MAX_READ_CHARS = 60_000

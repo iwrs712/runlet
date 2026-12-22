@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from runlet import LocalSandboxProvider, SandboxToolProvider, ToolContext
+from runlet import LocalSandboxProvider, SandboxToolProvider, ToolContext, ToolRegistry
 
 
 async def make_sandbox(tmp_path):
@@ -109,8 +109,6 @@ async def test_sandbox_tool_without_sandbox_is_a_clean_error():
 
 
 async def test_sandbox_tool_schemas_are_self_contained_and_validate_through_registry(tmp_path):
-    from runlet.tools import ToolRegistry
-
     sandbox, _tools, context = await make_sandbox(tmp_path)
     registry = ToolRegistry([SandboxToolProvider()])
     definitions = await registry.snapshot(context)

@@ -7,9 +7,16 @@ from typing import Any
 
 import pytest
 
-from runlet import Runlet, RunletConfig, LocalSandboxProvider, events as ev, tool
+from runlet import (
+    FunctionToolProvider,
+    LocalSandboxProvider,
+    Runlet,
+    RunletConfig,
+    ToolResult,
+    events as ev,
+    tool,
+)
 from runlet.testing import ScriptedModel, events_of_kind, wait_for_state, wait_for_turn
-from runlet.tools import ToolResult
 
 
 def make_kernel(db_url, model, *, sandbox=None, **kwargs):
@@ -185,8 +192,6 @@ async def test_repeated_identical_failure_reminds_then_fuses(db_url):
     model = ScriptedModel([failing_call, failing_call, failing_call, failing_call])
     kernel = make_kernel(db_url, model, providers=[])
     # Replace the provider list with a single FunctionToolProvider.
-    from runlet.tools import FunctionToolProvider
-
     kernel._providers = (FunctionToolProvider([fragile]),)
     await kernel.setup()
     conversation_id = (await kernel.create_conversation())["id"]

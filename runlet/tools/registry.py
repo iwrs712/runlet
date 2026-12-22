@@ -1,15 +1,4 @@
-"""Tool contracts, the canonical registry and small authoring helpers.
-
-A tool is one JSON Schema contract sent to the model and enforced before the
-provider runs. Providers receive only validated arguments. ``pydantic`` models
-can be passed as ``args_model`` to generate the schema; plain JSON Schema and
-zero-argument tools work too.
-
-This mirrors the production kernel's boundary: the registry composes providers
-deterministically, validates with the same schema the model saw, and turns any
-provider failure into a normal failed :class:`ToolResult` so the loop never
-loses a tool lifecycle.
-"""
+"""Tool registry, validation, authoring decorator and function provider."""
 
 from __future__ import annotations
 
@@ -18,108 +7,13 @@ import copy
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from typing import Any, Protocol
+from dataclasses import dataclass
+from typing import Any
 
 from jsonschema import Draft202012Validator
 
-from .control import ControlFlow, TurnCancelled
-
-EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
-
-
-@dataclass(frozen=True)
-class ToolCall:
-    """A validated model request to execute one visible tool."""
-
-    id: str
-    name: str
-    arguments: Mapping[str, Any]
-
-
-@dataclass
-class ToolContext:
-    """Identity and cancellation boundary passed to every provider call."""
-
-    conversation_id: str
-    turn_id: str = ""
-    working_dir: str = "/workspace"
-    tool_call_id: str | None = None
-    signal: Any | None = None
-    #: The conversation's sandbox, attached once preparation finished.
-    sandbox: Any | None = None
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def is_cancelled(self) -> bool:
-        signal = self.signal
-        return bool(signal is not None and callable(getattr(signal, "is_set", None)) and signal.is_set())
-
-    def with_call(self, tool_call_id: str | None) -> "ToolContext":
-        return replace(self, tool_call_id=tool_call_id)
-
-
-@dataclass(frozen=True, slots=True)
-class ToolDefinition:
-    """Provider-neutral tool descriptor."""
-
-    name: str
-    description: str
-    input_schema: Mapping[str, Any]
-    provider: str = "core"
-    read_only: bool = False
-    strict: bool = True
-
-    def as_openai(self) -> dict[str, Any]:
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": copy.deepcopy(dict(self.input_schema)),
-                "strict": self.strict,
-            },
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class ToolResult:
-    """Structured result returned to the agent loop."""
-
-    content: str | list[dict[str, Any]]
-    details: Mapping[str, Any] = field(default_factory=dict)
-    is_error: bool = False
-    error_type: str | None = None
-    defer_completion: bool = False
-
-    def as_dict(self) -> dict[str, Any]:
-        content: str | list[dict[str, Any]] = self.content
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        return {
-            "content": content,
-            "details": copy.deepcopy(dict(self.details)),
-            **({"is_error": True} if self.is_error else {}),
-            **({"error_type": self.error_type} if self.error_type else {}),
-        }
-
-    def as_model_message(self) -> str:
-        """The tool message the model reads: its text, plus the error contract."""
-
-        content = self.content
-        if isinstance(content, str):
-            text = content
-        else:
-            text = "".join(
-                str(item.get("text") or "")
-                for item in content
-                if isinstance(item, Mapping) and str(item.get("type") or "text") == "text"
-            )
-        payload: dict[str, Any] = {"content": text}
-        if self.is_error:
-            payload["is_error"] = True
-            payload["error_type"] = self.error_type or "tool_error"
-        return json.dumps(payload, ensure_ascii=False)
-
+from ..core.control import ControlFlow, TurnCancelled
+from ..core.tools import BaseToolProvider, ToolContext, ToolDefinition, ToolResult
 
 def result_from_value(value: Any) -> ToolResult:
     """Normalize whatever a provider returned into a ToolResult."""
@@ -155,30 +49,6 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(child) for child in value]
     return value
-
-
-class ToolProvider(Protocol):
-    provider_id: str
-
-    async def definitions(self, context: ToolContext) -> Sequence[ToolDefinition]: ...
-
-    async def execute(self, name: str, arguments: Mapping[str, Any], context: ToolContext) -> ToolResult: ...
-
-    async def close(self) -> None: ...
-
-
-class BaseToolProvider:
-    """Convenience base for providers with no shutdown work."""
-
-    provider_id = "provider"
-
-    async def close(self) -> None:
-        return None
-
-    async def continuation_required(self, _context: ToolContext) -> bool:
-        """Whether the loop must request another model decision."""
-
-        return False
 
 
 def _coerce_model_values(schema: Mapping[str, Any], value: Any) -> Any:

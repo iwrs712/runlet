@@ -15,10 +15,11 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
-from . import events as ev
-from .control import ControlFlow
-from .messages import ARGUMENT_ERROR_TYPES
-from .tools import ToolCall, ToolContext, ToolDefinition, ToolRegistry, ToolResult
+from ..core import events as ev
+from ..core.control import ControlFlow
+from ..core.messages import ARGUMENT_ERROR_TYPES
+from ..core.tools import ToolCall, ToolContext, ToolDefinition, ToolResult
+from .registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ EventEmitter = Callable[..., Awaitable[None]]
 FailureObserver = Callable[[dict[str, Any]], None]
 
 
-class ToolExecutor:
+class RegistryToolExecutor:
     """Execute registry calls and report each one as the turn's events."""
 
     def __init__(
@@ -219,4 +220,4 @@ class ToolExecutor:
         return result.as_model_message()
 
 
-__all__ = ["ToolExecutor"]
+__all__ = ["RegistryToolExecutor"]

@@ -153,6 +153,14 @@ def sse_frame(event: Mapping[str, Any]) -> str:
     return f"id: {seq}\n{body}" if seq else body
 
 
+def json_safe(value: Any) -> Any:
+    """A JSON-round-tripped copy: whatever is stored can always be read back."""
+
+    import json
+
+    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+
+
 def _json(value: Any) -> str:
     import json
 
@@ -196,6 +204,7 @@ __all__ = [
     "USER",
     "Vocabulary",
     "WORKSPACE_UNAVAILABLE",
+    "json_safe",
     "live_output",
     "now_iso",
     "sse_frame",

@@ -59,3 +59,6 @@ include = ["runlet*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
+
+[tool.setuptools.package-data]
+runlet = ["py.typed"]

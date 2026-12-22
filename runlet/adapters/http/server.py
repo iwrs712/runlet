@@ -20,14 +20,14 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .runner import Runlet
-from .store import (
+from ...ports.storage import (
     ConversationExists,
     ConversationNotFound,
     NoRunningTurn,
     TurnIdConflict,
     TurnInProgress,
 )
+from ...runtime.runlet import Runlet
 
 
 class NewConversation(BaseModel):

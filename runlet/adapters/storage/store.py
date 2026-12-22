@@ -1,18 +1,4 @@
-"""Persistence for conversations, their event log, suspensions and checkpoints.
-
-One database holds everything the control plane owns. The same code runs on
-PostgreSQL (``postgresql+asyncpg://``) and SQLite (``sqlite+aiosqlite://``,
-which is what local demos and the tests use). Every event append takes the
-conversation row lock (``SELECT ... FOR UPDATE`` on PostgreSQL; a process-wide
-lock on SQLite) and assigns the next ``seq`` in the same transaction that
-updates the conversation's summary columns, so the row never disagrees with the
-log.
-
-Durable execution lives here too: a running turn owns a lease
-(``lease_owner`` / ``lease_expires_at``), and :class:`TurnCheckpoint` stores the
-tool loop's state after every model/tool round. A turn whose lease expired is
-claimed by a recovery pass and resumed from its checkpoint (see ``runner.py``).
-"""
+"""SQLAlchemy implementation of the storage port (PostgreSQL and SQLite)."""
 
 from __future__ import annotations
 
@@ -20,39 +6,39 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import (
-    JSON,
-    DateTime,
-    Float,
-    ForeignKey,
-    Index,
-    Integer,
-    String,
-    UniqueConstraint,
-    and_,
-    delete,
-    or_,
-    select,
-    update,
-)
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
 
-from . import events as ev
+from ...core import events as ev
+from ...ports.storage import (
+    Admission,
+    Checkpoint,
+    Conversation,
+    ConversationExists,
+    ConversationNotFound,
+    LoadedTurn,
+    NoRunningTurn,
+    SteerAdmission,
+    StoreError,
+    TurnIdConflict,
+    TurnInProgress,
+)
+from .orm import (
+    Base,
+    CheckpointRow,
+    ConversationRow,
+    EventRow,
+    SuspensionRow,
+    utcnow as _utcnow,
+)
 
 
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _iso(value: datetime | None) -> str | None:
+def _iso(value: Any) -> Any:
     return value.isoformat() if value is not None else None
 
 
@@ -60,163 +46,6 @@ def json_safe(value: Any) -> Any:
     """A JSON-round-tripped copy: whatever is stored can always be read back."""
 
     return json.loads(json.dumps(value, ensure_ascii=False, default=str))
-
-
-class StoreError(Exception):
-    """Base error of the store's admission rules."""
-
-
-class ConversationNotFound(StoreError):
-    def __init__(self, conversation_id: str) -> None:
-        super().__init__(f"conversation {conversation_id!r} does not exist")
-        self.conversation_id = conversation_id
-
-
-class ConversationExists(StoreError):
-    def __init__(self, conversation_id: str) -> None:
-        super().__init__(f"conversation {conversation_id!r} already exists")
-        self.conversation_id = conversation_id
-
-
-class TurnInProgress(StoreError):
-    def __init__(self, turn_id: str) -> None:
-        super().__init__(f"conversation already has running turn {turn_id!r}")
-        self.turn_id = turn_id
-
-
-class TurnIdConflict(StoreError):
-    def __init__(self, turn_id: str) -> None:
-        super().__init__(f"turn id {turn_id!r} already names another conversation's turn")
-        self.turn_id = turn_id
-
-
-class NoRunningTurn(StoreError):
-    def __init__(self, conversation_id: str) -> None:
-        super().__init__(f"conversation {conversation_id!r} has no running turn")
-
-
-class Base(DeclarativeBase):
-    pass
-
-
-class ConversationRow(Base):
-    __tablename__ = "conversations"
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    title: Mapped[str] = mapped_column(String(256), nullable=False, default="New conversation")
-    working_dir: Mapped[str] = mapped_column(String(512), nullable=False, default="/workspace")
-    #: Application-owned metadata, e.g. ``{"sandbox_id": "..."}``, model override.
-    meta: Mapped[dict] = mapped_column("metadata", JSON, nullable=False, default=dict)
-
-    #: The counter that assigns events.seq.
-    next_event_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    #: Reserved in the admission transaction, cleared with the turn's ending.
-    running_turn_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    #: Durable cancellation for this exact turn.
-    cancel_turn_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    #: The newest turn.ended outcome.
-    last_outcome: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    #: The parked turn an answer may resume.
-    suspended_turn_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    suspended_at_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
-
-    #: The execution lease of the running turn.
-    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    lease_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
-
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-
-
-class EventRow(Base):
-    __tablename__ = "events"
-    __table_args__ = (
-        UniqueConstraint("conversation_id", "seq", name="uq_events_conversation_seq"),
-        Index("ix_events_conversation_kind", "conversation_id", "kind"),
-        Index("ix_events_conversation_turn", "conversation_id", "turn_id"),
-        Index("ix_events_turn_started", "turn_id", "kind"),
-    )
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    conversation_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
-    )
-    seq: Mapped[int] = mapped_column(Integer, nullable=False)
-    turn_id: Mapped[str] = mapped_column(String(128), nullable=False, default="")
-    kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    role: Mapped[str] = mapped_column(String(16), nullable=False, default=ev.SYSTEM)
-    data: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-
-
-class SuspensionRow(Base):
-    __tablename__ = "turn_suspensions"
-
-    conversation_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
-    )
-    turn_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    state: Mapped[dict] = mapped_column(JSON, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-
-
-class CheckpointRow(Base):
-    """The tool loop's state after the last completed step of a running turn."""
-
-    __tablename__ = "turn_checkpoints"
-
-    conversation_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
-    )
-    turn_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    phase: Mapped[str] = mapped_column(String(32), nullable=False)
-    state: Mapped[dict] = mapped_column(JSON, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-
-
-# -- Plain records returned to callers -------------------------------------
-
-
-@dataclass(frozen=True)
-class Conversation:
-    id: str
-    title: str
-    working_dir: str
-    meta: dict[str, Any]
-    next_event_seq: int
-    running_turn_id: str | None
-    last_outcome: str | None
-    suspended_turn_id: str | None
-    suspended_at_seq: int | None
-    created_at: datetime
-    updated_at: datetime
-    lease_owner: str | None = None
-    lease_expires_at: float | None = None
-
-    @property
-    def state(self) -> str:
-        """What the conversation is doing, derived from its columns alone."""
-
-        if self.running_turn_id:
-            return "running"
-        if self.last_outcome:
-            return self.last_outcome
-        return "idle"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "title": self.title,
-            "working_dir": self.working_dir,
-            "metadata": dict(self.meta or {}),
-            "state": self.state,
-            "running_turn_id": self.running_turn_id,
-            "last_outcome": self.last_outcome,
-            "suspended_turn_id": self.suspended_turn_id,
-            "next_event_seq": self.next_event_seq,
-            "created_at": _iso(self.created_at),
-            "updated_at": _iso(self.updated_at),
-        }
 
 
 def _conversation(row: ConversationRow) -> Conversation:
@@ -247,34 +76,6 @@ def event_from_row(row: EventRow) -> ev.Event:
         at=_iso(row.created_at),
         id=row.id,
     )
-
-
-@dataclass(frozen=True)
-class Admission:
-    event: ev.Event
-    turn_id: str
-    idempotent: bool
-
-
-@dataclass(frozen=True)
-class SteerAdmission:
-    event: ev.Event
-    turn_id: str
-    idempotent: bool
-
-
-@dataclass(frozen=True)
-class Checkpoint:
-    phase: str
-    state: dict[str, Any]
-    updated_at: datetime
-
-
-@dataclass(frozen=True)
-class LoadedTurn:
-    conversation: Conversation
-    started: ev.Event
-    suspension: dict[str, Any] | None = None
 
 
 class RunletStore:
@@ -807,19 +608,4 @@ class RunletStore:
             return bool(result.rowcount)
 
 
-__all__ = [
-    "Admission",
-    "Base",
-    "Checkpoint",
-    "Conversation",
-    "ConversationExists",
-    "ConversationNotFound",
-    "RunletStore",
-    "LoadedTurn",
-    "NoRunningTurn",
-    "SteerAdmission",
-    "StoreError",
-    "TurnIdConflict",
-    "TurnInProgress",
-    "json_safe",
-]
+__all__ = ["RunletStore", "event_from_row", "json_safe"]

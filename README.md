@@ -45,6 +45,52 @@ Runlet
   bus, tool providers, event vocabulary or lifecycle hooks without touching the
   loop.
 
+## Architecture
+
+Runlet is a hexagonal (ports & adapters) package with one-way dependencies;
+`tests/test_layering.py` fails the build if a layer imports outward.
+
+```text
+HTTP / SSE client
+        │
+        ▼
+adapters/http/server.py (inbound adapter)
+        │
+        ▼
+runtime/   Runlet façade · TurnRunner · history · recovery · config
+        │
+        ├──▶ tools/     ToolRegistry (composite) · RegistryToolExecutor · providers
+        ├──▶ ports/     Store · ModelClient · SandboxProvider · EventBus (interfaces + records)
+        └──▶ adapters/  storage (SQLAlchemy) · models (httpx) · sandboxes (E2B/local) · bus (memory/Redis)
+                     │
+                     ▼
+core/   events · control · messages · tools contracts · retry · guardrails · loop state machine
+        (pure domain; imports nothing outward — no I/O, no HTTP, no SQL, no SDKs)
+```
+
+| Layer | Package | Responsibility and rule |
+|---|---|---|
+| Domain | `runlet.core` | Value objects, event vocabulary, tool/executor contracts, retry policy and the `ToolLoop` state machine. No external dependencies beyond the standard library. |
+| Ports | `runlet.ports` | The interfaces the runtime depends on: `Store`, `ModelClient`, `SandboxProvider`, `EventBus`, plus records and errors. Depends only on `core`. |
+| Tools | `runlet.tools` | `ToolRegistry` composing `ToolProvider`s, `RegistryToolExecutor`, `@tool` + pydantic schema inlining, built-in `ask_user` and the sandbox toolbox. Depends on `core` and `ports`. |
+| Adapters | `runlet.adapters.*` | Concrete port implementations: OpenAI-compatible model client, E2B/local sandboxes, SQLAlchemy storage, in-memory/Redis buses, and the inbound FastAPI/SSE server. |
+| Application | `runlet.runtime` | The `Runlet` façade (admission, streaming, cancellation, recovery, dispatch), `TurnRunner` (one turn: model rounds, sandbox preparation, ending), dialogue projection, recovery helpers, `RunletConfig`/`Hooks`. Acts as the composition root for defaults. |
+
+Design patterns used, and where:
+
+- **Ports & Adapters (dependency inversion).** `Runlet` and `TurnRunner` never name a concrete database, SDK or HTTP library; they talk to `ports.*` protocols. Swapping a backend is adding an adapter.
+- **Facade.** `Runlet` is the application-facing API; the package `__init__` re-exports one stable surface; `TurnRunner` encapsulates one turn's execution behind `run()`.
+- **Repository.** `ports.storage.Store` returns plain records (`Conversation`, `Admission`, `Checkpoint`, …); `adapters.storage.RunletStore` owns row-locked event appends, leases and checkpoints.
+- **State machine.** `core.loop.ToolLoop` transitions explicitly through `before_model → model → tools/guard`, with `LoopSnapshot` as the serialisable parked state.
+- **Strategy.** `ModelClient`, `SandboxProvider`, `EventBus`, `ToolProvider` and `RetryPolicy` are interchangeable strategies selected by configuration.
+- **Composite.** `ToolRegistry` treats many `ToolProvider`s as one validated tool catalog.
+- **Template Method.** `BaseToolProvider` supplies default `close`/`continuation_required` hooks for providers.
+- **Observer / Pub-Sub.** `EventBus` fans durable events and live frames to subscribers; `Hooks` let an embedding application observe model calls and turn endings without coupling to internals.
+- **Dependency injection / composition root.** `RunletConfig(store=..., bus=..., model=..., sandbox=..., providers=...)` — tests inject `ScriptedModel`, `LocalSandboxProvider`, and any store.
+- **Value objects / DTOs.** `Event`, `ToolCall`, `ToolContext`, `ToolResult`, `LoopSnapshot`, `Conversation`, `Admission`.
+
+Layering is enforced by `tests/test_layering.py` (AST-based import checks): `core` imports nothing outward, `ports` only `core`, `tools` only `core`/`ports`/`tools`, and adapters only inward (the HTTP adapter may call the runtime).
+
 ## Installation
 
 ```bash
@@ -65,7 +111,7 @@ nothing beyond the base dependencies is needed to run the examples and tests.
 ### Try it offline (no API key)
 
 ```bash
-python examples/offline_demo.py    # real kernel + local sandbox, scripted model
+python examples/offline_demo.py    # real Runlet run + local sandbox, scripted model
 python examples/approval_flow.py   # ask_user suspends the turn; the answer resumes it
 python examples/custom_tools.py    # pydantic tool schema + billing/settlement hooks
 python examples/recovery_demo.py   # process dies mid-tool; a new one resumes it
@@ -172,7 +218,7 @@ Durable events carry `{seq, turn_id, kind, role, at, data}`:
 Live frames carry no `seq`: `delta.text`, `delta.reasoning`, `tool.started`,
 `notice`, `state`.
 
-Extend the vocabulary per kernel:
+Extend the vocabulary per instance:
 
 ```python
 from runlet import RunletConfig, Vocabulary
@@ -221,18 +267,17 @@ transcript or later requests. See `examples/custom_tools.py` and
 ### Sandboxes
 
 `SandboxProvider` has two methods: `create(conversation_id, metadata)` and
-`connect(sandbox_id)`. The kernel stores the returned sandbox id in the
+`connect(sandbox_id)`. Runlet stores the returned sandbox id in the
 conversation metadata, reconnects on the next turn (and after a restart), and
 creates a fresh one if the old one is gone. The model call starts immediately;
 the sandbox prepares beside it, and only a tool call waits for preparation. A
 preparation failure fails the turn as `workspace_unavailable` without losing
 the model response.
 
-**E2B** (`runlet.e2b_sandbox.E2BSandboxProvider`):
+**E2B** (`E2BSandboxProvider`):
 
 ```python
-from runlet import Runlet, RunletConfig
-from runlet.e2b_sandbox import E2BSandboxProvider
+from runlet import E2BSandboxProvider, Runlet, RunletConfig
 
 kernel = Runlet(RunletConfig(
     model=...,
@@ -353,7 +398,7 @@ so a dropped frame costs latency, never an event.
 
 ## Design notes and what is left out
 
-Runlet is the kernel only. Product features from the production Runlet control
+Runlet is the core runtime only. Product features from the production Runlet control
 plane live in the application layer and are intentionally not included:
 
 - The three-phase owner loop (general → PRD review → coding), its prompts and
@@ -376,25 +421,46 @@ for new tools, `Vocabulary` for new events, `SandboxProvider` and
 
 ```text
 runlet/
-  events.py          event vocabulary, envelopes, SSE framing
-  store.py           SQLAlchemy models + RunletStore (admission, leases, checkpoints)
-  bus.py             in-process event bus; bus_redis.py: Redis Pub/Sub bus
-  model.py           ModelClient protocol, OpenAI-compatible streaming client, retry policy
-  tools.py           ToolDefinition/ToolResult/ToolRegistry, @tool, pydantic schemas
-  executor.py        durable tool(running)/tool(ok|error) events, argument retry pruning
-  loop.py            ToolLoop state machine, suspensions, guardrails, finish check
-  guardrails.py      failure fingerprint/streak, continuation nudges, safety fuses
-  providers.py       ask_user (suspension showcase)
-  sandbox.py         Sandbox protocol + LocalSandboxProvider
-  e2b_sandbox.py     E2BSandboxProvider (official e2b SDK, lazy import)
-  sandbox_tools.py   bash/read/write/edit/glob/grep over Sandbox
-  runner.py          Runlet: admission, execution, recovery, hooks
-  server.py          FastAPI app factory + SSE stream
-  testing.py         ScriptedModel and wait helpers
-examples/            offline_demo, approval_flow, custom_tools, recovery_demo,
-                     http_server, coding_agent
-tests/               store, loop, sandbox, E2B adapter, model client, recovery, server
-.github/workflows/   CI: pytest + offline demo on Python 3.11–3.13
+  __init__.py            public façade (single stable import surface)
+  py.typed
+  core/                  domain layer — no I/O
+    events.py            event vocabulary, envelopes, SSE framing, json_safe
+    control.py           ControlFlow / Suspended / suspend / resuming
+    messages.py          model/tool message envelope helpers
+    tools.py             ToolCall, ToolContext, ToolDefinition, ToolResult, ToolProvider, ToolExecutor protocols
+    guardrails.py        failure fingerprints/streaks, continuation nudges, safety fuses
+    retry.py             model error vocabulary + RetryPolicy/backoff helpers
+    loop.py              ToolLoop state machine, LoopSnapshot, suspension resume, finish check
+  ports/                 hexagonal interfaces (depend on core only)
+    storage.py           Store protocol + records + errors
+    model.py             ModelClient protocol
+    sandbox.py           Sandbox / SandboxProvider protocols, results, path guard
+    bus.py               EventBus protocol + bounded Subscription
+  tools/                 tool layer
+    registry.py          ToolRegistry (composite), @tool, pydantic schema inlining, FunctionToolProvider
+    executor.py          RegistryToolExecutor: durable tool events, argument retry pruning
+    providers.py         AskUserProvider (suspension showcase)
+    sandbox_tools.py     SandboxToolProvider: bash/read/write/edit/glob/grep
+  adapters/
+    models/openai.py     OpenAIChatClient over httpx + usage normalisation
+    sandboxes/local.py   LocalSandboxProvider (development and tests)
+    sandboxes/e2b.py     E2BSandboxProvider (official e2b SDK, lazy import)
+    storage/orm.py       SQLAlchemy rows
+    storage/store.py     RunletStore (row-locked seq, leases, checkpoints)
+    bus/memory.py        InMemoryEventBus
+    bus/redis.py         RedisEventBus (one Pub/Sub per process)
+    http/server.py       FastAPI app factory + SSE endpoint
+  runtime/               application layer
+    config.py            RunletConfig, Hooks, call_hook
+    history.py           project_history (dialogue projection from events)
+    recovery.py          checkpoint and tool-event recovery helpers
+    turn.py              TurnRunner + settle_turn
+    runlet.py            Runlet façade
+  testing.py             ScriptedModel and wait helpers
+examples/                offline_demo, approval_flow, custom_tools, recovery_demo,
+                         http_server, coding_agent
+tests/                   behaviour tests + layering guards (test_layering.py)
+.github/workflows/       CI: pytest + offline demo on Python 3.11–3.13
 ```
 
 ## Contributing

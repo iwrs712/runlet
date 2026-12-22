@@ -27,12 +27,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from runlet import (  # noqa: E402
-    Runlet,
-    RunletConfig,
+    E2BSandboxProvider,
     LocalSandboxProvider,
     OpenAIChatClient,
+    Runlet,
+    RunletConfig,
 )
-from runlet.e2b_sandbox import E2BSandboxProvider  # noqa: E402
 
 SYSTEM_PROMPT = """You are a coding agent working inside a sandbox workspace.
 

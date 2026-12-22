@@ -17,7 +17,7 @@ import posixpath
 from collections.abc import Mapping
 from typing import Any
 
-from .sandbox import CommandResult, SandboxEntry, SandboxUnavailable
+from ...ports.sandbox import CommandResult, SandboxEntry, SandboxUnavailable
 
 
 class E2BSandbox:

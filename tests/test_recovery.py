@@ -5,8 +5,7 @@ import time
 
 import pytest
 
-from runlet import Runlet, RunletConfig, events as ev, tool
-from runlet.store import RunletStore
+from runlet import FunctionToolProvider, Runlet, RunletConfig, events as ev, tool
 from runlet.testing import ScriptedModel, events_of_kind, wait_for_turn
 
 
@@ -32,8 +31,6 @@ async def test_crashed_turn_is_recovered_from_checkpoint_without_rerunning_start
     async def dangerous(args, context):
         executed.append(int(args["x"]))
         raise Crash("process died mid-tool")
-
-    from runlet.tools import FunctionToolProvider
 
     model = ScriptedModel(
         [
@@ -144,8 +141,6 @@ async def test_recovery_resumes_from_guard_after_tools_finished(db_url, tmp_path
     )
     async def succeeds(args, context):
         return "done"
-
-    from runlet.tools import FunctionToolProvider
 
     # First model call asks for the tool; the tool succeeds; then the second
     # model call crashes *after* the checkpoint exists at "guard".

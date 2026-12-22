@@ -4,14 +4,14 @@ import time
 
 import pytest
 
-from runlet import events as ev
-from runlet.store import (
+from runlet import (
     ConversationExists,
     ConversationNotFound,
-    RunletStore,
     NoRunningTurn,
+    RunletStore,
     TurnIdConflict,
     TurnInProgress,
+    events as ev,
 )
 
 

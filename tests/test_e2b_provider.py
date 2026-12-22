@@ -5,8 +5,7 @@ from typing import Any
 
 import pytest
 
-from runlet.e2b_sandbox import E2BSandboxProvider
-from runlet.sandbox import SandboxUnavailable
+from runlet import E2BSandboxProvider, SandboxUnavailable
 
 
 @dataclass

@@ -14,7 +14,7 @@ import json
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from . import events as ev
+from .core import events as ev
 
 Response = dict[str, Any] | Callable[[list[dict[str, Any]], list[dict[str, Any]]], Any] | BaseException
 

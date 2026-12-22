@@ -11,8 +11,8 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from .control import suspend
-from .tools import BaseToolProvider, ToolContext, ToolDefinition, ToolResult
+from ..core.control import suspend
+from ..core.tools import BaseToolProvider, ToolContext, ToolDefinition, ToolResult
 
 ASK_USER_KIND = "ask_user"
 MAX_QUESTIONS = 5

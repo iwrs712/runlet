@@ -19,7 +19,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-from .bus import Subscription
+from ...ports.bus import Subscription
 
 logger = logging.getLogger(__name__)
 
