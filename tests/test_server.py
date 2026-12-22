@@ -113,3 +113,29 @@ async def test_turn_in_progress_and_id_conflict_http_errors(db_url):
         release.set()
         await wait_for_end(client, one)
     await kernel.close()
+
+
+async def test_ui_static_hosting_and_cors(db_url, tmp_path):
+    (tmp_path / "index.html").write_text("<!doctype html><title>runlet inspector</title>", encoding="utf-8")
+    model = ScriptedModel([])
+    kernel = Runlet(
+        RunletConfig(database_url=db_url, model=model, recovery_interval=None, recover_on_start=False)
+    )
+    app = create_app(kernel, ui_dir=tmp_path, cors_origins=["http://localhost:5173"])
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        index = await client.get("/")
+        assert index.status_code == 200
+        assert "runlet inspector" in index.text
+        health = await client.get("/health")
+        assert health.status_code == 200
+        preflight = await client.options(
+            "/conversations",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert preflight.status_code in (200, 204)
+        assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    await kernel.close()

@@ -13,11 +13,15 @@ and then streams live frames; ``Last-Event-ID`` resumes a reconnect.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ...ports.storage import (
@@ -62,8 +66,17 @@ def _http_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail="internal error")
 
 
-def create_app(kernel: Runlet) -> FastAPI:
-    """Build the FastAPI app for one kernel. Its lifespan owns start/close."""
+def create_app(
+    kernel: Runlet,
+    *,
+    ui_dir: str | Path | None = None,
+    cors_origins: Sequence[str] | None = None,
+) -> FastAPI:
+    """Build the FastAPI app for one Runlet instance.
+
+    ``ui_dir`` mounts the built React inspector at ``/`` (API routes keep
+    precedence); ``cors_origins`` enables CORS for a separately served UI.
+    """
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -75,6 +88,14 @@ def create_app(kernel: Runlet) -> FastAPI:
 
     app = FastAPI(title="runlet", version="0.1.0", lifespan=lifespan)
     app.state.kernel = kernel
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(cors_origins),
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -180,6 +201,12 @@ def create_app(kernel: Runlet) -> FastAPI:
         now = body.now if body is not None else None
         recovered = await kernel.recover_stale(now=now)
         return {"recovered": recovered}
+
+    if ui_dir is not None:
+        directory = Path(ui_dir)
+        if not directory.is_dir():
+            raise FileNotFoundError(f"inspector UI directory not found: {directory}")
+        app.mount("/", StaticFiles(directory=str(directory), html=True), name="inspector")
 
     return app
 

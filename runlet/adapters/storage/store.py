@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import and_, delete, or_, select, update
@@ -38,8 +39,12 @@ from .orm import (
 )
 
 
-def _iso(value: Any) -> Any:
-    return value.isoformat() if value is not None else None
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
 
 
 def json_safe(value: Any) -> Any:

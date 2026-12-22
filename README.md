@@ -199,6 +199,43 @@ curl -N localhost:8000/conversations/$CID/stream
 Conflicts are `409` (`turn_in_progress`, reusing a `turn_id` across
 conversations, steering with no running turn); a missing conversation is `404`.
 
+## Inspector UI
+
+![Runlet Inspector](inspector/screenshot.png)
+
+The repository ships a React + TypeScript inspector (`inspector/`, built with
+Vite) that talks to the HTTP API and the SSE tail:
+
+- conversation sidebar with live state dots and creation/refresh;
+- turn timeline: user / answer / steer bubbles, streaming model text and
+  reasoning, expandable tool cards (input, output, status, duration), question
+  cards with option chips and answer-and-resume, and a turn footer with outcome,
+  reason, timings and token usage;
+- steer while a turn runs, cancel the turn, and trigger a recovery pass;
+- a raw JSON event inspector plus conversation metadata tab — click any event
+  card to inspect its envelope;
+- reconnectable SSE connection indicator, light/dark theme.
+
+### Run it
+
+```bash
+# build the SPA once; Runlet then serves it from `/`
+cd inspector
+npm install
+npm run build
+cd ..
+python examples/http_server.py --offline        # http://127.0.0.1:8000/  (UI + API)
+
+# development with hot reload (Vite proxies /conversations, /health, /maintenance to :8000)
+python examples/http_server.py --offline
+cd inspector && npm run dev                     # http://localhost:5173
+```
+
+`examples/http_server.py` mounts `inspector/dist` when it exists and enables
+CORS. For your own server use `create_app(kernel, ui_dir="inspector/dist",
+cors_origins=["*"])`. When the UI is served from a different origin, build with
+`VITE_API_BASE=https://api.example.com` (e.g. in `inspector/.env.local`).
+
 ## Core concepts
 
 ### Events
@@ -436,10 +473,19 @@ runlet/
     turn.py              TurnRunner + settle_turn
     runlet.py            Runlet façade
   testing.py             ScriptedModel and wait helpers
+inspector/               React + TypeScript inspector SPA (Vite)
+  src/App.tsx            conversation loading, SSE stream loop, commands
+  src/api.ts             typed HTTP client
+  src/stream.ts          fetch-based SSE parser
+  src/components/        Sidebar, ConversationHeader, Timeline, TurnBlock,
+                         ToolCard, QuestionCard, Composer, InspectorPanel, ...
+  src/styles.css         dark/light theme variables and layout
+  vite.config.ts         dev proxy to :8000
+  screenshot.png
 examples/                offline_demo, approval_flow, custom_tools, recovery_demo,
                          http_server, coding_agent
 tests/                   behaviour tests + layering guards (test_layering.py)
-.github/workflows/       CI: pytest + offline demo on Python 3.11–3.13
+.github/workflows/       CI: pytest + offline demo (Python 3.11–3.13) + inspector build
 ```
 
 ## Contributing
@@ -450,6 +496,7 @@ Issues and pull requests are welcome. Keep tests offline and deterministic
 ```bash
 python -m pytest -q
 python examples/offline_demo.py
+cd inspector && npm run build
 ```
 
 ## License

@@ -25,3 +25,19 @@ jobs:
         run: python -m pytest -q
       - name: Offline demo
         run: python examples/offline_demo.py
+
+  inspector:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: inspector/package-lock.json
+      - name: Install
+        working-directory: inspector
+        run: npm ci
+      - name: Type-check and build
+        working-directory: inspector
+        run: npm run build

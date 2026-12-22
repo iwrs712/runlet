@@ -205,3 +205,15 @@ async def test_missing_conversation_raises(db_url):
     with pytest.raises(ConversationNotFound):
         await store.request_cancel("nope")
     await store.close()
+
+
+async def test_timestamps_round_trip_with_utc_offset(db_url):
+    store = RunletStore(db_url)
+    await store.create_tables()
+    conversation = await store.create_conversation(conversation_id="conv-utc")
+    assert conversation.to_dict()["created_at"].endswith("+00:00")
+    event = await store.append_event("conv-utc", ev.MESSAGE, turn_id="t1", role=ev.ASSISTANT, data={"text": "hi"})
+    assert event.at is not None and event.at.endswith("+00:00")
+    replayed = await store.list_events("conv-utc")
+    assert replayed[0].at is not None and replayed[0].at.endswith("+00:00")
+    await store.close()

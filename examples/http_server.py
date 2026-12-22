@@ -69,8 +69,17 @@ def main() -> None:
             recovery_interval=30.0,
         )
     )
-    app = create_app(kernel)
+    ui_dir = Path(__file__).resolve().parent.parent / "inspector" / "dist"
+    app = create_app(
+        kernel,
+        ui_dir=ui_dir if ui_dir.is_dir() else None,
+        cors_origins=["*"],
+    )
     print(f"Runlet HTTP API on http://{args.host}:{args.port}  (offline={args.offline})")
+    if ui_dir.is_dir():
+        print(f"Inspector UI     on http://{args.host}:{args.port}/")
+    else:
+        print("Inspector UI     : run `cd inspector && npm install && npm run build` to serve it here")
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
