@@ -322,6 +322,8 @@ class Tool:
     handler: Callable[[dict[str, Any], ToolContext], Awaitable[Any] | Any]
     read_only: bool = False
     strict: bool = True
+    requires_confirmation: bool = False
+    confirmation_note: str | None = None
 
     def definition(self, provider: str = "functions") -> ToolDefinition:
         return ToolDefinition(
@@ -331,6 +333,8 @@ class Tool:
             provider=provider,
             read_only=self.read_only,
             strict=self.strict,
+            requires_confirmation=self.requires_confirmation,
+            confirmation_note=self.confirmation_note,
         )
 
 
@@ -343,8 +347,14 @@ def tool(
     input_schema: Mapping[str, Any] | None = None,
     read_only: bool = False,
     strict: bool = True,
+    requires_confirmation: bool = False,
+    confirmation_note: str | None = None,
 ) -> Any:
-    """Decorate a function ``fn(arguments: dict, context) -> result`` as a Tool."""
+    """Decorate a function ``fn(arguments: dict, context) -> result`` as a Tool.
+
+    ``requires_confirmation=True`` parks the turn for human approval before the
+    tool runs; ``confirmation_note`` is the note shown on the approval card.
+    """
 
     def decorate(fn: Callable[..., Any]) -> Tool:
         schema: dict[str, Any]
@@ -377,6 +387,8 @@ def tool(
             handler=async_handler,
             read_only=read_only,
             strict=strict,
+            requires_confirmation=requires_confirmation,
+            confirmation_note=confirmation_note,
         )
 
     if func is not None:

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Mapping
 
 from ..core import events as ev
 from ..ports.storage import Store
@@ -61,8 +62,10 @@ async def project_history(
         if not spoken(item.turn_id):
             continue
         if item.kind == ev.TURN_STARTED:
-            turn_input = data.get("input") if isinstance(data.get("input"), dict) else {}
+            turn_input = data.get("input") if isinstance(data.get("input"), Mapping) else {}
             text = str(turn_input.get("text") or "").strip()
+            if not text and isinstance(turn_input.get("answers"), Mapping):
+                text = json.dumps(dict(turn_input["answers"]), ensure_ascii=False)
             if text:
                 history.append({"role": "user", "content": text})
         elif item.kind == ev.MESSAGE:
@@ -70,15 +73,27 @@ async def project_history(
             if text and data.get("final"):
                 history.append({"role": "assistant", "content": text})
         elif item.kind == ev.QUESTION:
-            asked = data.get("questions")
-            if not isinstance(asked, list):
-                asked = [{"question": data.get("question")}]
-            texts = [
-                str(entry.get("question") or "").strip()
-                for entry in asked
-                if isinstance(entry, dict)
-            ]
-            question = "\n".join(text for text in texts if text)
+            if data.get("kind") == "approval":
+                note = str(data.get("note") or "").strip()
+                question = note or f"Approve running tool {data.get('tool_name') or 'tool'}?"
+            else:
+                asked = data.get("questions")
+                if not isinstance(asked, list):
+                    asked = [{"question": data.get("question")}]
+                texts = [
+                    str(entry.get("question") or "").strip()
+                    for entry in asked
+                    if isinstance(entry, Mapping)
+                ]
+                if not any(texts):
+                    fields = data.get("fields")
+                    if isinstance(fields, list):
+                        texts = [
+                            f"{entry.get('name')}: {entry.get('description') or ''}".strip(": ")
+                            for entry in fields
+                            if isinstance(entry, Mapping) and entry.get("name")
+                        ]
+                question = "\n".join(text for text in texts if text)
             if question:
                 history.append({"role": "assistant", "content": question})
     return history

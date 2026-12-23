@@ -28,7 +28,7 @@ interface TurnBlockProps {
   conversation: Conversation;
   selectedEvent: RunletEvent | null;
   onSelect: (event: RunletEvent) => void;
-  onAnswer: (text: string) => Promise<boolean>;
+  onAnswer: (text: string, input?: Record<string, unknown>) => Promise<boolean>;
 }
 
 function isSelected(selected: RunletEvent | null, event: RunletEvent): boolean {

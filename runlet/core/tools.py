@@ -61,6 +61,12 @@ class ToolDefinition:
     provider: str = "core"
     read_only: bool = False
     strict: bool = True
+    #: Park the turn for human approval before this tool runs. The approval is
+    #: a ``question`` event with ``kind = "approval"`` and resumes through the
+    #: normal suspension snapshot.
+    requires_confirmation: bool = False
+    #: Optional note shown to the human in the approval card.
+    confirmation_note: str | None = None
 
     def as_openai(self) -> dict[str, Any]:
         return {

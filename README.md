@@ -210,8 +210,9 @@ Vite) that talks to the HTTP API and the SSE tail:
 
 - conversation sidebar with live state dots and creation/refresh;
 - turn timeline: user / answer / steer bubbles, streaming model text and
-  reasoning, expandable tool cards (input, output, status, duration), question
-  cards with option chips and answer-and-resume, and a turn footer with outcome,
+  reasoning, expandable tool cards (input, output, status, duration), structured
+  question cards (option chips, multi-select, typed fields) and approval cards
+  (Approve / Reject) with answer-and-resume, and a turn footer with outcome,
   reason, timings and token usage;
 - steer while a turn runs, cancel the turn, and trigger a recovery pass;
 - a raw JSON event inspector plus conversation metadata tab — click any event
@@ -279,6 +280,20 @@ kernel = agent.build()                      # a configured Runlet
 await kernel.start()
 ```
 
+A default `Agent()` has **no tools** (`tools=()`), like a bare model client.
+Built-in tools are named and opt-in: `"sandbox"` (bash/read/write/edit/glob/grep),
+`"todo"` and `"ask_user"`. The usual starter set is exported as `BASIC_TOOLS`:
+
+```python
+from runlet import BASIC_TOOLS, Agent
+
+agent = Agent(
+    model=...,                              # ModelSpec / mapping / name / ModelClient
+    sandbox="local",                        # "local", "e2b", "none" or a SandboxSpec/provider
+    tools=list(BASIC_TOOLS),                # ("sandbox", "todo", "ask_user")
+)
+```
+
 In Python, `tools` may also contain custom `@tool` objects or `ToolProvider`
 instances; `model` may be a `ModelSpec`, a mapping, a model name, or any
 `ModelClient` (tests pass `ScriptedModel` directly); `sandbox` may be a
@@ -298,7 +313,7 @@ Durable events carry `{seq, turn_id, kind, role, at, data}`:
 | `message` | `text`, `reasoning`, `final` |
 | `tool` | `call_id`, `name`, `input`, `status` (`running` / `ok` / `error` / `rejected`), `output`, `duration_ms` |
 | `steer` | `steer_id`, `text` |
-| `question` | `kind`, `call_id`, `questions` (the payload the parking tool suspended with) |
+| `question` | `kind` (`ask_user` or `approval`), `call_id`, `questions`/`fields` or `tool_name`/`arguments`/`note` (the payload the parking tool suspended with) |
 | `turn.ended` | `outcome` (`completed` / `awaiting_input` / `failed` / `cancelled` / `interrupted`), `reason`, `detail`, `usage`, `timings` |
 | `compaction` | reserved for context compaction |
 
@@ -345,6 +360,40 @@ from runlet import suspend
 answer = suspend(context.tool_call_id, {"kind": "confirm", "question": "Proceed?"})
 ```
 
+**Structured `ask_user`.** The built-in `ask_user` tool accepts either
+`questions` (choice/feedback prompts with `options`, optional `{label,
+description}` entries, `multi_select`, `allow_custom`, `header`, `key`) or
+`fields` (typed form fields: `name`, `type` in `str/int/float/bool/list/dict`,
+`description`, `required`, `default`, `options`) or both in one call. The turn
+parks with a `question` event carrying the normalized schema; the answer is a
+structured map, either as `input={"answers": {"key": value, ...}}` on
+`submit_turn` (or the HTTP turn body) or a plain string for a single legacy
+question. Values are coerced to the declared field types and required fields are
+validated; validation errors are returned to the model as a tool error. The
+resumed tool result is JSON (`{"key": value, ...}`), and the Inspector renders
+the form (option chips, multi-select, typed inputs, checkboxes).
+
+**Approval gate (`requires_confirmation`).** Any tool can declare
+`requires_confirmation=True` (plus an optional `confirmation_note`) on
+`@tool(...)` or `ToolDefinition`:
+
+```python
+@tool(name="delete_data", description="Delete data",
+      requires_confirmation=True, confirmation_note="Delete production data?")
+async def delete_data(args, context):
+    ...
+```
+
+Before the tool runs, `RegistryToolExecutor` parks the turn through the same
+suspension snapshot: the question event has `kind = "approval"`, `tool_name`,
+`arguments`, `note` and approve/reject labels; the tool is **not** called yet.
+Resume with `input={"answers": {"approved": True}}` (or `"yes"`) to execute it,
+or `{"approved": False}` (or `"no"`) to reject — rejection records a `tool`
+event with status `rejected`, returns an `approval_denied` tool error to the
+model, and never runs the tool. Confirmation-gated tools are never batched with
+concurrent read-only calls. The Inspector shows an approval card with
+Approve / Reject buttons. See `examples/hitl_demo.py`.
+
 Validation uses the same JSON Schema sent to the model; harmless scalar
 coercions (`"5"` → `5`) are normalized first. Calls whose arguments fail
 validation are returned to the model to retry but never written to the durable
@@ -358,7 +407,7 @@ transcript or later requests. See `examples/custom_tools.py` and
 |---|---|
 | `bash`, `read`, `write`, `edit`, `glob`, `grep` | sandbox toolbox over the `SandboxProvider` (file read/write, command execution, search) |
 | `todo` | conversation-scoped task list (`init` / `append` / `start` / `done` / `drop` / `block` / `unblock` / `rm` / `view`), persisted in conversation metadata; while any item is open the loop nudges the model to continue (`continuation_required`) |
-| `ask_user` | suspend the turn on a question; the answer resumes the same tool call |
+| `ask_user` | suspend the turn on structured questions / typed fields; the answer resumes the same tool call |
 
 **MCP client.** `MCPToolProvider` connects to MCP servers through the official
 `mcp` SDK (the `mcp` extra; imported lazily). Both Streamable HTTP and stdio
@@ -578,8 +627,8 @@ runlet/
     bus.py               EventBus protocol + bounded Subscription
   tools/                 tool layer
     registry.py          ToolRegistry (composite), @tool, pydantic schema inlining, FunctionToolProvider
-    executor.py          RegistryToolExecutor: durable tool events, argument retry pruning
-    providers.py         AskUserProvider (suspension showcase)
+    executor.py          RegistryToolExecutor: durable tool events, argument retry pruning, approval gate
+    providers.py         AskUserProvider: structured questions/fields (suspension showcase)
     sandbox_tools.py     SandboxToolProvider: bash/read/write/edit/glob/grep
     todo.py              TodoProvider: conversation-scoped todo list + continuation
   adapters/
@@ -612,9 +661,9 @@ inspector/               React + TypeScript inspector SPA (Vite)
   src/styles.css         dark/light theme variables and layout
   vite.config.ts         dev proxy to :8000
   screenshot.png
-examples/                offline_demo, approval_flow, custom_tools, recovery_demo,
-                         http_server, coding_agent, declarative_agent, agent.yaml,
-                         mcp_agent, observability
+examples/                offline_demo, approval_flow, hitl_demo, custom_tools,
+                         recovery_demo, http_server, coding_agent,
+                         declarative_agent, agent.yaml, mcp_agent, observability
 tests/                   behaviour tests + layering guards (test_layering.py)
 .github/workflows/       CI: pytest + offline demo (Python 3.11–3.13) + inspector build
 ```

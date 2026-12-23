@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from runlet import Agent, SandboxSpec  # noqa: E402
+from runlet import BASIC_TOOLS, Agent, SandboxSpec  # noqa: E402
 from runlet.testing import ScriptedModel, wait_for_turn  # noqa: E402
 
 
@@ -57,7 +57,7 @@ def offline_agent(workdir: Path) -> Agent:
         instructions="You are a concise coding agent. Use todos for multi-step work.",
         model=model,
         sandbox=SandboxSpec(type="local", root_dir=str(workdir / "sandboxes")),
-        tools=["sandbox", "todo", "ask_user"],
+        tools=list(BASIC_TOOLS),  # ("sandbox", "todo", "ask_user") — opt-in; default Agent has no tools
         database_url=f"sqlite+aiosqlite:///{workdir / 'agent.db'}",
         recovery_interval=None,
     )

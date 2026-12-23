@@ -43,17 +43,46 @@ export interface TurnEndedData {
   timings?: Record<string, number>;
 }
 
-export interface QuestionItem {
+export interface AskOption {
+  label: string;
+  description?: string;
+}
+
+export interface QuestionPrompt {
+  key?: string;
   question: string;
+  header?: string;
+  options?: Array<string | AskOption>;
+  multi_select?: boolean;
+  allow_custom?: boolean;
+  required?: boolean;
+  type?: string;
+}
+
+export interface FieldPrompt {
+  name: string;
+  type?: string;
+  description?: string;
+  required?: boolean;
+  default?: unknown;
   options?: string[];
 }
 
 export interface QuestionData {
   kind?: string;
   call_id?: string;
-  questions?: QuestionItem[];
+  questions?: QuestionPrompt[];
+  fields?: FieldPrompt[];
   question?: string;
+  options?: Array<string | AskOption>;
+  multi_select?: boolean;
   allow_custom?: boolean;
+  // Approval gate payload (kind = "approval")
+  tool_name?: string;
+  arguments?: unknown;
+  note?: string;
+  approve_label?: string;
+  reject_label?: string;
   [key: string]: unknown;
 }
 

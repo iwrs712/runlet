@@ -12,16 +12,46 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from ..core import events as ev
-from ..core.control import ControlFlow
+from ..core.control import ControlFlow, suspend
 from ..core.messages import ARGUMENT_ERROR_TYPES
 from ..core.tools import ToolCall, ToolContext, ToolDefinition, ToolResult
 from .registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+_APPROVE_WORDS = frozenset({
+    "yes", "y", "true", "1", "approve", "approved", "allow", "allowed",
+    "ok", "proceed", "confirm", "confirmed", "accept", "accepted",
+})
+_REJECT_WORDS = frozenset({
+    "no", "n", "false", "0", "reject", "rejected", "deny", "denied",
+    "cancel", "cancelled", "canceled", "stop", "decline", "declined",
+})
+
+
+def approval_decision(answer: Any) -> bool | None:
+    """Interpret a human approval answer as True (approve), False (reject), or None."""
+
+    if isinstance(answer, bool):
+        return answer
+    if isinstance(answer, Mapping):
+        for key in ("approved", "approve", "decision", "value", "answer", "confirm", "result"):
+            if key in answer:
+                return approval_decision(answer[key])
+        return None
+    if isinstance(answer, (list, tuple)) and len(answer) == 1:
+        return approval_decision(answer[0])
+    if isinstance(answer, str):
+        lowered = answer.strip().lower()
+        if lowered in _APPROVE_WORDS:
+            return True
+        if lowered in _REJECT_WORDS:
+            return False
+    return None
 
 EventEmitter = Callable[..., Awaitable[None]]
 FailureObserver = Callable[[dict[str, Any]], None]
@@ -124,10 +154,67 @@ class RegistryToolExecutor:
                 }
             )
 
+    async def _approval_gate(
+        self,
+        call: ToolCall,
+        validated: Mapping[str, Any],
+        definition: ToolDefinition,
+        hook_base: Mapping[str, Any],
+    ) -> ToolResult | None:
+        """Park the turn for human approval; return a rejection result, or None to proceed."""
+
+        payload = {
+            "kind": "approval",
+            "tool_call_id": call.id,
+            "tool_name": call.name,
+            "arguments": dict(validated),
+            "note": definition.confirmation_note
+            or f"Approve running tool {call.name} with these arguments?",
+            "approve_label": "Approve",
+            "reject_label": "Reject",
+        }
+        answer = suspend(call.id, payload)
+        decision = approval_decision(answer)
+        if decision is True:
+            return None
+        error_type = "approval_denied" if decision is False else "approval_invalid"
+        message = (
+            "The user rejected this tool call."
+            if decision is False
+            else "The approval answer could not be interpreted; expected approve or reject."
+        )
+        result = ToolResult(
+            content=message,
+            details={"tool_name": call.name, "arguments": dict(validated), "approved": False},
+            is_error=True,
+            error_type=error_type,
+        )
+        await self._hook(
+            self._on_tool_start,
+            arguments=dict(validated),
+            **hook_base,
+        )
+        await self._hook(
+            self._on_tool_end,
+            status=ev.TOOL_REJECTED,
+            duration_ms=0,
+            error_type=error_type,
+            output=result.as_dict(),
+            arguments=dict(validated),
+            **hook_base,
+        )
+        self._notify_failure(call.name, error_type, message)
+        await self._record(
+            call_id=call.id,
+            name=call.name,
+            arguments=dict(validated),
+            output={"reason": error_type, "message": message},
+            status=ev.TOOL_REJECTED,
+        )
+        return result
+
     async def invoke(self, call: ToolCall) -> str:
         self._ensure_active()
-        if self.before_tool is not None:
-            await self.before_tool()
         arguments = dict(call.arguments)
         call_id = call.id
         definition = next(
@@ -136,26 +223,9 @@ class RegistryToolExecutor:
         read_only = bool(definition.read_only) if definition is not None else False
         if definition is None or not definition.read_only:
             self.stats["workspace_mutated"] = True
-        hook_base = {
-            "conversation_id": self._context.conversation_id,
-            "turn_id": self._context.turn_id,
-            "call_id": call_id,
-            "name": call.name,
-            "read_only": read_only,
-        }
-        await self._hook(self._on_tool_start, arguments=arguments, **hook_base)
         validated, validation_error = self._registry.validate(call.name, arguments)
         if validation_error is not None:
             error_type = str(validation_error.get("error_type") or "schema_validation_error")
-            await self._hook(
-                self._on_tool_end,
-                status=ev.TOOL_REJECTED,
-                duration_ms=0,
-                error_type=error_type,
-                output=validation_error,
-                arguments=arguments,
-                **hook_base,
-            )
             self._notify_failure(
                 call.name,
                 error_type,
@@ -186,6 +256,21 @@ class RegistryToolExecutor:
                 )
             return json.dumps(validation_error, ensure_ascii=False)
 
+        hook_base = {
+            "conversation_id": self._context.conversation_id,
+            "turn_id": self._context.turn_id,
+            "call_id": call_id,
+            "name": call.name,
+            "read_only": read_only,
+        }
+        if definition is not None and definition.requires_confirmation:
+            rejection = await self._approval_gate(call, validated or {}, definition, hook_base)
+            if rejection is not None:
+                return rejection.as_model_message()
+
+        if self.before_tool is not None:
+            await self.before_tool()
+        await self._hook(self._on_tool_start, arguments=validated or arguments, **hook_base)
         await self._emit(
             ev.TOOL,
             call_id=call_id,
@@ -286,4 +371,4 @@ class RegistryToolExecutor:
         return result.as_model_message()
 
 
-__all__ = ["RegistryToolExecutor"]
+__all__ = ["RegistryToolExecutor", "approval_decision"]

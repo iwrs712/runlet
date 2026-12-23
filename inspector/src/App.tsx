@@ -340,7 +340,7 @@ export function App() {
   }, []);
 
   const sendMessage = useCallback(
-    async (text: string): Promise<boolean> => {
+    async (text: string, input?: Record<string, unknown>): Promise<boolean> => {
       if (!selectedId) return false;
       setError(null);
       try {
@@ -348,19 +348,10 @@ export function App() {
           await api.steer(selectedId, text);
           setNotice({ id: Date.now(), text: "Message joined the running turn (steer)", tone: "info" });
         } else {
-          const result = await api.submitTurn(selectedId, text);
-          setConversation((current) =>
-            current
-              ? { ...current, state: "running", running_turn_id: result.turn_id, last_outcome: null }
-              : current,
-          );
-          setConversations((list) =>
-            list.map((item) =>
-              item.id === selectedId
-                ? { ...item, state: "running", running_turn_id: result.turn_id, last_outcome: null }
-                : item,
-            ),
-          );
+          // The durable turn.started/turn.ended frames drive the conversation
+          // state; an optimistic write here would race a turn that settles
+          // before the HTTP response arrives.
+          await api.submitTurn(selectedId, text, undefined, input);
           setNotice(null);
         }
         return true;
@@ -416,7 +407,10 @@ export function App() {
     }
   }, [refreshConversations, refreshConversation]);
 
-  const answerQuestion = useCallback((text: string) => sendMessage(text), [sendMessage]);
+  const answerQuestion = useCallback(
+    (text: string, input?: Record<string, unknown>) => sendMessage(text, input),
+    [sendMessage],
+  );
 
   return (
     <div className={`app-shell ${inspectorOpen ? "inspector-open" : ""}`}>

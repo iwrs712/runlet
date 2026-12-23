@@ -10,7 +10,7 @@ interface TimelineProps {
   loading: boolean;
   selectedEvent: RunletEvent | null;
   onSelect: (event: RunletEvent) => void;
-  onAnswer: (text: string) => Promise<boolean>;
+  onAnswer: (text: string, input?: Record<string, unknown>) => Promise<boolean>;
 }
 
 interface TurnGroup {

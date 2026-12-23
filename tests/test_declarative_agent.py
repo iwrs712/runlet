@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from runlet import (
+    BASIC_TOOLS,
     Agent,
     LocalSandboxProvider,
     ModelSpec,
@@ -166,3 +167,17 @@ def test_declarative_agent_validation_and_spec_builders(monkeypatch):
     assert kernel.config.sandbox is None
     provider_ids = [getattr(item, "provider_id", "") for item in kernel.config.providers]
     assert provider_ids == ["ask_user"]
+
+
+async def test_default_agent_has_no_tools_and_builtin_set_is_named(db_url):
+    assert BASIC_TOOLS == ("sandbox", "todo", "ask_user")
+    model = ScriptedModel([{"content": "no tools needed"}])
+    agent = Agent(model=model, database_url=db_url, recovery_interval=None)
+    kernel = agent.build()
+    await kernel.setup()
+    conversation_id = (await kernel.create_conversation())["id"]
+    await kernel.submit_turn(conversation_id, "hello")
+    events = await wait_for_turn(kernel, conversation_id)
+    assert events_of_kind(events, ev.TURN_ENDED)[-1]["data"]["outcome"] == ev.COMPLETED
+    assert model.calls[0]["tools"] == []
+    await kernel.close()

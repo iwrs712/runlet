@@ -51,14 +51,23 @@ _CONTINUATION_NUDGE = (
 )
 
 
-def answer_value(turn_input: Mapping[str, Any]) -> str:
+def answer_value(turn_input: Mapping[str, Any]) -> Any:
+    """The value a suspended tool call resumes with.
+
+    Structured ``answers`` (a mapping, or a positional list) are preserved so
+    ``ask_user`` fields and approval decisions keep their types; plain text
+    remains the legacy single-value form.
+    """
+
+    answers = turn_input.get("answers")
+    if isinstance(answers, Mapping):
+        return dict(answers)
+    if isinstance(answers, list):
+        return list(answers)
+    if turn_input.get("answer") is not None:
+        return turn_input.get("answer")
     if turn_input.get("text"):
         return str(turn_input.get("text"))
-    answers = turn_input.get("answers")
-    if isinstance(answers, list):
-        return "\n".join(str(item) for item in answers)
-    if turn_input.get("answer") is not None:
-        return str(turn_input.get("answer"))
     return json.dumps(dict(turn_input), ensure_ascii=False)
 
 
@@ -680,9 +689,7 @@ class TurnRunner:
                     history = await project_history(
                         self.store, conversation_id, before_seq=started.seq or 0
                     )
-                    prompt_text = (
-                        answer_value(turn_input).strip() if turn_input.get("text") else ""
-                    )
+                    prompt_text = str(turn_input.get("text") or "").strip()
                     initial_messages = list(history)
                     if prompt_text:
                         initial_messages.append({"role": "user", "content": prompt_text})

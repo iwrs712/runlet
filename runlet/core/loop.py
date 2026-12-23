@@ -445,7 +445,12 @@ class ToolLoop:
                     position += 1
                     continue
                 definition = definitions.get(name)
-                if not self._concurrent or definition is None or not definition.read_only:
+                if (
+                    not self._concurrent
+                    or definition is None
+                    or not definition.read_only
+                    or definition.requires_confirmation
+                ):
                     content = await self._invoke_tool(call, ctx.tool_executor)
                     results[call.id] = content
                     tool_messages.append(_tool_message(call, content))
@@ -457,7 +462,11 @@ class ToolLoop:
                     if next_call.id in prior:
                         break
                     next_definition = definitions.get(next_name)
-                    if next_definition is None or not next_definition.read_only:
+                    if (
+                        next_definition is None
+                        or not next_definition.read_only
+                        or next_definition.requires_confirmation
+                    ):
                         break
                     group.append(next_call)
                     position += 1

@@ -16,11 +16,13 @@ Or in Python::
     )
     kernel = agent.build()
 
-Built-in tools: ``sandbox`` (bash/read/write/edit/glob/grep), ``todo`` and
-``ask_user``. Custom ``Tool`` objects or ``ToolProvider`` instances can be
-listed in ``tools`` directly in Python. MCP servers are declared in
-``mcp_servers`` (Streamable HTTP or stdio). ``otel`` / ``langfuse`` turn the
-optional observability hooks on without wiring them by hand.
+A default ``Agent()`` has **no tools** (``tools=()``), like a bare model
+client. Built-in tools are named and opt-in: ``"sandbox"``
+(bash/read/write/edit/glob/grep), ``"todo"`` and ``"ask_user"``; the common
+set is exported as ``BASIC_TOOLS``. Custom ``Tool`` objects or ``ToolProvider``
+instances can be listed in ``tools`` directly in Python. MCP servers are
+declared in ``mcp_servers`` (Streamable HTTP or stdio). ``otel`` / ``langfuse``
+turn the optional observability hooks on without wiring them by hand.
 """
 
 from __future__ import annotations
@@ -50,6 +52,8 @@ DEFAULT_INSTRUCTIONS = (
     "When the work is done, answer the user directly and concisely."
 )
 BUILTIN_TOOLS = ("sandbox", "todo", "ask_user")
+#: The usual starter set: file/command tools, todo list and ask_user.
+BASIC_TOOLS = BUILTIN_TOOLS
 
 
 @dataclass
@@ -165,7 +169,7 @@ class Agent:
     instructions: str = DEFAULT_INSTRUCTIONS
     model: Any = None
     sandbox: Any = "local"
-    tools: Sequence[Any] = BUILTIN_TOOLS
+    tools: Sequence[Any] = ()
     mcp_servers: Sequence[Any] = ()
     database_url: str = "sqlite+aiosqlite:///./runlet.db"
     hooks: Hooks | None = None
@@ -314,6 +318,7 @@ class Agent:
 
 __all__ = [
     "Agent",
+    "BASIC_TOOLS",
     "BUILTIN_TOOLS",
     "DEFAULT_INSTRUCTIONS",
     "ModelSpec",

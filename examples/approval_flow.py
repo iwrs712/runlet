@@ -59,7 +59,8 @@ async def main() -> None:
         events = await kernel.get_events(conversation_id)
         question = [item for item in events if item["kind"] == ev.QUESTION][-1]
         asked = question["data"]["questions"][0]
-        print(f"agent asks : {asked['question']}  options={asked['options']}")
+        labels = [item["label"] if isinstance(item, dict) else item for item in asked.get("options", [])]
+        print(f"agent asks : {asked['question']}  options={labels}")
         print(f"turn ended : {[i for i in events if i['kind'] == ev.TURN_ENDED][-1]['data']['outcome']}")
 
         # The answer is an ordinary message; admission types it as "answer".

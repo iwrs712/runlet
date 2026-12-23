@@ -116,5 +116,7 @@ def test_public_facade_exports_the_extension_points():
         "create_otel_hooks",
         "create_langfuse_hooks",
         "combine_hooks",
+        "BASIC_TOOLS",
+        "BUILTIN_TOOLS",
     ):
         assert hasattr(runlet, name), f"runlet.{name} is missing from the public facade"

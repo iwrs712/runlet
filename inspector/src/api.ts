@@ -100,10 +100,18 @@ export const api = {
     return collected;
   },
 
-  submitTurn(conversationId: string, text: string, turnId?: string): Promise<SubmitResult> {
+  submitTurn(
+    conversationId: string,
+    text: string,
+    turnId?: string,
+    input?: Record<string, unknown>,
+  ): Promise<SubmitResult> {
+    const payload: Record<string, unknown> = { text };
+    if (turnId) payload.turn_id = turnId;
+    if (input) payload.input = input;
     return request<SubmitResult>(`/conversations/${encodeURIComponent(conversationId)}/turns`, {
       method: "POST",
-      body: JSON.stringify({ text, ...(turnId ? { turn_id: turnId } : {}) }),
+      body: JSON.stringify(payload),
     });
   },
 
